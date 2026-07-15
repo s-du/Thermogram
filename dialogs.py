@@ -1710,6 +1710,456 @@ class AlignmentDialog(QDialog):
         self.scene.addItem(QGraphicsPixmapItem(QPixmap.fromImage(qimage)))
 
 
+class OrthoImportDialog(QtWidgets.QDialog):
+    """Dialog to configure orthomosaic import."""
+
+    def __init__(self, folder_path, image_files, parent=None):
+        super().__init__(parent)
+        self.folder_path = folder_path
+        self.image_files = list(image_files)
+
+        self.setWindowTitle("Import orthomosaics")
+        self.setMinimumWidth(560)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(f"Folder: {folder_path}"))
+
+        form = QFormLayout()
+        self.combo_rgb = QComboBox()
+        self.combo_th = QComboBox()
+        self.combo_rgb.addItems(self.image_files)
+        self.combo_th.addItems(self.image_files)
+        form.addRow("RGB orthomosaic:", self.combo_rgb)
+        form.addRow("Thermal orthomosaic:", self.combo_th)
+
+        self.check_aligned = QCheckBox("Orthos are aligned and have the same resolution")
+        self.check_aligned.setChecked(True)
+        self.check_georef = QCheckBox("Orthos are georeferenced")
+        form.addRow("", self.check_aligned)
+        form.addRow("", self.check_georef)
+
+        self.combo_th_type = QComboBox()
+        self.combo_th_type.addItems([
+            "Raw thermal TIFF (embedded temperatures)",
+            "White hot image (TIFF/JPG)",
+        ])
+        form.addRow("Thermal source type:", self.combo_th_type)
+
+        self.edit_tmin = QLineEdit()
+        self.edit_tmax = QLineEdit()
+        dv = QDoubleValidator(-1000.0, 5000.0, 3, self)
+        dv.setNotation(QDoubleValidator.Notation.StandardNotation)
+        self.edit_tmin.setValidator(dv)
+        self.edit_tmax.setValidator(dv)
+        self.edit_tmin.setText("20.0")
+        self.edit_tmax.setText("60.0")
+        form.addRow("White-hot min temp (C):", self.edit_tmin)
+        form.addRow("White-hot max temp (C):", self.edit_tmax)
+
+        layout.addLayout(form)
+
+        self.label_note = QLabel(
+            "Note: thermal ortho must be raw thermal TIFF or white-hot TIFF/JPG."
+        )
+        self.label_note.setWordWrap(True)
+        layout.addWidget(self.label_note)
+
+        self.buttonBox = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.buttonBox.accepted.connect(self.accept)
+        self.buttonBox.rejected.connect(self.reject)
+        layout.addWidget(self.buttonBox)
+
+        self.combo_th_type.currentIndexChanged.connect(self._sync_controls)
+        self._sync_controls()
+
+    def _sync_controls(self):
+        white_hot = self.combo_th_type.currentIndex() == 1
+        self.edit_tmin.setEnabled(white_hot)
+        self.edit_tmax.setEnabled(white_hot)
+
+    def accept(self):
+        rgb_name = self.combo_rgb.currentText()
+        th_name = self.combo_th.currentText()
+        if not rgb_name or not th_name:
+            QMessageBox.warning(self, "Invalid selection", "Please select RGB and Thermal files.")
+            return
+        if rgb_name == th_name:
+            QMessageBox.warning(self, "Invalid selection", "RGB and Thermal files must be different.")
+            return
+
+        if self.combo_th_type.currentIndex() == 1:
+            try:
+                tmin = float(self.edit_tmin.text())
+                tmax = float(self.edit_tmax.text())
+            except ValueError:
+                QMessageBox.warning(self, "Invalid temperatures", "Please provide valid min/max temperatures.")
+                return
+            if tmax <= tmin:
+                QMessageBox.warning(self, "Invalid temperatures", "Max temperature must be greater than min.")
+                return
+        super().accept()
+
+    def get_options(self):
+        th_type = "raw_tiff" if self.combo_th_type.currentIndex() == 0 else "white_hot"
+        opts = {
+            "rgb_path": os.path.join(self.folder_path, self.combo_rgb.currentText()),
+            "thermal_path": os.path.join(self.folder_path, self.combo_th.currentText()),
+            "aligned_same_resolution": self.check_aligned.isChecked(),
+            "georeferenced": self.check_georef.isChecked(),
+            "thermal_type": th_type,
+            "white_hot_tmin": None,
+            "white_hot_tmax": None,
+        }
+        if th_type == "white_hot":
+            opts["white_hot_tmin"] = float(self.edit_tmin.text())
+            opts["white_hot_tmax"] = float(self.edit_tmax.text())
+        return opts
+
+
+class _OrthoPointView(QGraphicsView):
+    pointClicked = pyqtSignal(QPointF)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._zoom = 1.0
+        self.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+        )
+        self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+
+    def wheelEvent(self, event):
+        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+        self._zoom *= factor
+        self.scale(factor, factor)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton:
+            self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        elif event.button() == Qt.MouseButton.LeftButton:
+            self.pointClicked.emit(self.mapToScene(event.pos()))
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton:
+            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        super().mouseReleaseEvent(event)
+
+
+class OrthoAlignmentDialog(QtWidgets.QDialog):
+    """Point-based orthomosaic alignment with independent viewers."""
+
+    def __init__(self, rgb_bgr, thermal_gray, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Align orthomosaics")
+        self.resize(1300, 860)
+
+        self.rgb_full = self._ensure_rgb_uint8(rgb_bgr)
+        self.th_full = self._ensure_gray_uint8(thermal_gray)
+        self.rgb_disp = self._downscale_for_ui(self.rgb_full)
+        self.th_disp = self._downscale_for_ui(self.th_full)
+
+        self.rgb_h_full, self.rgb_w_full = self.rgb_full.shape[:2]
+        self.th_h_full, self.th_w_full = self.th_full.shape[:2]
+        self.rgb_h_disp, self.rgb_w_disp = self.rgb_disp.shape[:2]
+        self.th_h_disp, self.th_w_disp = self.th_disp.shape[:2]
+
+        self.rgb_points = []  # original RGB coords
+        self.th_points = []   # original thermal coords
+        self._rgb_markers = []
+        self._th_markers = []
+        self._affine = None
+
+        root = QVBoxLayout(self)
+        split = QHBoxLayout()
+        root.addLayout(split, 1)
+
+        self.rgb_scene = QGraphicsScene(self)
+        self.th_scene = QGraphicsScene(self)
+        self.rgb_view = _OrthoPointView(self)
+        self.th_view = _OrthoPointView(self)
+        self.rgb_view.setScene(self.rgb_scene)
+        self.th_view.setScene(self.th_scene)
+        self.rgb_view.pointClicked.connect(lambda p: self._add_point("rgb", p))
+        self.th_view.pointClicked.connect(lambda p: self._add_point("th", p))
+
+        split.addWidget(self._build_panel("RGB orthomosaic", self.rgb_view))
+        split.addWidget(self._build_panel("Thermal orthomosaic", self.th_view))
+
+        self._set_scene_image(self.rgb_scene, self.rgb_disp, rgb=True)
+        self._set_scene_image(self.th_scene, self.th_disp, rgb=False)
+        self._initial_fit_done = False
+        QtCore.QTimer.singleShot(0, self._fit_views_initial)
+
+        controls = QHBoxLayout()
+        root.addLayout(controls)
+        self.info_label = QLabel("Add at least 3 matching points on each image (left-click). Right-drag to pan, wheel to zoom.")
+        controls.addWidget(self.info_label, 1)
+
+        self.btn_clear_last = QPushButton("Clear last pair")
+        self.btn_clear_all = QPushButton("Clear all")
+        self.btn_align = QPushButton("Align")
+        controls.addWidget(self.btn_clear_last)
+        controls.addWidget(self.btn_clear_all)
+        controls.addWidget(self.btn_align)
+
+        self.btn_clear_last.clicked.connect(self._clear_last_pair)
+        self.btn_clear_all.clicked.connect(self._clear_all_points)
+        self.btn_align.clicked.connect(self._align_and_preview)
+
+        button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        button_box.accepted.connect(self.accept)
+        button_box.rejected.connect(self.reject)
+        root.addWidget(button_box)
+
+    @staticmethod
+    def _ensure_rgb_uint8(img):
+        arr = np.asarray(img)
+        if arr.ndim == 2:
+            arr = cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_GRAY2BGR)
+        elif arr.ndim == 3 and arr.shape[2] == 4:
+            arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+        elif arr.ndim == 3 and arr.shape[2] == 1:
+            arr = cv2.cvtColor(arr[:, :, 0].astype(np.uint8), cv2.COLOR_GRAY2BGR)
+        elif arr.ndim != 3 or arr.shape[2] != 3:
+            raise ValueError(f"Unsupported RGB array shape: {arr.shape}")
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(arr)
+
+    @staticmethod
+    def _ensure_gray_uint8(img):
+        arr = np.asarray(img)
+        if arr.ndim == 3:
+            if arr.shape[2] == 4:
+                arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2GRAY)
+            elif arr.shape[2] == 3:
+                arr = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+            elif arr.shape[2] == 1:
+                arr = arr[:, :, 0]
+            else:
+                raise ValueError(f"Unsupported thermal array shape: {arr.shape}")
+        elif arr.ndim != 2:
+            raise ValueError(f"Unsupported thermal array shape: {arr.shape}")
+        if arr.dtype != np.uint8:
+            arr_f = arr.astype(np.float32)
+            mn = float(np.nanmin(arr_f)) if arr_f.size else 0.0
+            mx = float(np.nanmax(arr_f)) if arr_f.size else 1.0
+            if not np.isfinite(mn) or not np.isfinite(mx) or mx <= mn:
+                arr = np.zeros(arr.shape[:2], dtype=np.uint8)
+            else:
+                arr = np.asarray(np.clip((arr_f - mn) / (mx - mn), 0.0, 1.0) * 255.0, dtype=np.uint8)
+        return np.ascontiguousarray(arr)
+
+    @staticmethod
+    def _downscale_for_ui(arr, max_dim=2048):
+        h, w = arr.shape[:2]
+        m = max(h, w)
+        if m <= max_dim:
+            return arr
+        scale = float(max_dim) / float(m)
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        return cv2.resize(arr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+    def _build_panel(self, title, view):
+        box = QGroupBox(title, self)
+        lay = QVBoxLayout(box)
+        lay.addWidget(view)
+        return box
+
+    def _fit_views_initial(self):
+        if self._initial_fit_done:
+            return
+        self.rgb_view.resetTransform()
+        self.th_view.resetTransform()
+        self.rgb_view.fitInView(self.rgb_scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self.th_view.fitInView(self.th_scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self._initial_fit_done = True
+
+    def _set_scene_image(self, scene, arr, rgb=True):
+        scene.clear()
+        if rgb:
+            arr_show = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
+            fmt = QImage.Format.Format_RGB888
+        else:
+            arr_show = arr
+            fmt = QImage.Format.Format_Grayscale8
+        qimg = QImage(arr_show.data, arr_show.shape[1], arr_show.shape[0], arr_show.strides[0], fmt).copy()
+        scene.addPixmap(QPixmap.fromImage(qimg))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QtCore.QTimer.singleShot(0, self._fit_views_initial)
+
+    def _add_marker(self, scene, x, y, idx):
+        r = 8.0
+        pen = QPen(QColor(255, 60, 60))
+        pen.setWidth(2)
+        brush = QBrush(QColor(255, 220, 220, 180))
+        circ = scene.addEllipse(x - r, y - r, 2 * r, 2 * r, pen, brush)
+        txt = scene.addText(str(idx))
+        txt.setDefaultTextColor(QColor(255, 40, 40))
+        txt.setPos(x + r + 2, y - r - 2)
+        return (circ, txt)
+
+    def _add_point(self, which, scene_point):
+        if which == "rgb":
+            x = float(np.clip(scene_point.x(), 0, self.rgb_w_disp - 1))
+            y = float(np.clip(scene_point.y(), 0, self.rgb_h_disp - 1))
+            x_o = x * self.rgb_w_full / max(1, self.rgb_w_disp)
+            y_o = y * self.rgb_h_full / max(1, self.rgb_h_disp)
+            self.rgb_points.append((x_o, y_o))
+            self._rgb_markers.append(self._add_marker(self.rgb_scene, x, y, len(self.rgb_points)))
+        else:
+            x = float(np.clip(scene_point.x(), 0, self.th_w_disp - 1))
+            y = float(np.clip(scene_point.y(), 0, self.th_h_disp - 1))
+            x_o = x * self.th_w_full / max(1, self.th_w_disp)
+            y_o = y * self.th_h_full / max(1, self.th_h_disp)
+            self.th_points.append((x_o, y_o))
+            self._th_markers.append(self._add_marker(self.th_scene, x, y, len(self.th_points)))
+        self._update_info()
+
+    def _update_info(self):
+        self.info_label.setText(
+            f"RGB points: {len(self.rgb_points)} | Thermal points: {len(self.th_points)}. "
+            "Need >=3 and equal counts."
+        )
+
+    def _remove_marker_pair(self, markers):
+        if not markers:
+            return
+        circ, txt = markers.pop()
+        for item in (circ, txt):
+            if item is not None and item.scene() is not None:
+                item.scene().removeItem(item)
+
+    def _clear_last_pair(self):
+        if self.rgb_points:
+            self.rgb_points.pop()
+            self._remove_marker_pair(self._rgb_markers)
+        if self.th_points:
+            self.th_points.pop()
+            self._remove_marker_pair(self._th_markers)
+        self._affine = None
+        self._update_info()
+
+    def _clear_all_points(self):
+        self.rgb_points.clear()
+        self.th_points.clear()
+        while self._rgb_markers:
+            self._remove_marker_pair(self._rgb_markers)
+        while self._th_markers:
+            self._remove_marker_pair(self._th_markers)
+        self._affine = None
+        self._update_info()
+
+    @staticmethod
+    def _show_preview(parent, rgb_disp, th_disp, affine_disp):
+        h_r, w_r = rgb_disp.shape[:2]
+        th_warped = cv2.warpAffine(th_disp, affine_disp, (w_r, h_r), flags=cv2.INTER_LINEAR, borderValue=0)
+        th_color = cv2.applyColorMap(th_warped, cv2.COLORMAP_INFERNO)
+        preview = cv2.addWeighted(rgb_disp, 0.45, th_color, 0.55, 0.0)
+
+        dlg = QDialog(parent)
+        dlg.setWindowTitle("Alignment preview")
+        dlg.resize(1000, 700)
+        lay = QVBoxLayout(dlg)
+        lbl = QLabel()
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(lbl, 1)
+        btn = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        btn.rejected.connect(dlg.reject)
+        btn.accepted.connect(dlg.accept)
+        lay.addWidget(btn)
+
+        rgb_show = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
+        qimg = QImage(rgb_show.data, rgb_show.shape[1], rgb_show.shape[0], rgb_show.strides[0], QImage.Format.Format_RGB888).copy()
+        pix = QPixmap.fromImage(qimg)
+        lbl.setPixmap(pix.scaled(lbl.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+        def _resize(_e):
+            lbl.setPixmap(pix.scaled(lbl.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        dlg.resizeEvent = _resize
+        dlg.exec()
+
+    def _align_and_preview(self):
+        if len(self.rgb_points) < 3 or len(self.th_points) < 3 or len(self.rgb_points) != len(self.th_points):
+            QMessageBox.warning(self, "Not enough points", "Add at least 3 matching points on each image (same count).")
+            return
+
+        src = np.asarray(self.th_points, dtype=np.float32).reshape(-1, 1, 2)
+        dst = np.asarray(self.rgb_points, dtype=np.float32).reshape(-1, 1, 2)
+        affine, _inliers = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=3.0)
+        if affine is None:
+            QMessageBox.warning(self, "Alignment failed", "Could not estimate alignment from selected points.")
+            return
+        self._affine = affine
+        sx_r = self.rgb_w_disp / max(1.0, float(self.rgb_w_full))
+        sy_r = self.rgb_h_disp / max(1.0, float(self.rgb_h_full))
+        sx_t = self.th_w_disp / max(1.0, float(self.th_w_full))
+        sy_t = self.th_h_disp / max(1.0, float(self.th_h_full))
+
+        sr = np.array([[sx_r, 0, 0], [0, sy_r, 0], [0, 0, 1]], dtype=np.float64)
+        st_inv = np.array([[1.0 / max(sx_t, 1e-9), 0, 0], [0, 1.0 / max(sy_t, 1e-9), 0], [0, 0, 1]], dtype=np.float64)
+        a = np.eye(3, dtype=np.float64)
+        a[:2, :] = affine
+        a_disp = sr @ a @ st_inv
+        self._show_preview(self, self.rgb_disp, self.th_disp, a_disp[:2, :])
+
+    @classmethod
+    def transform_temperature_matrix(cls, temp_matrix, target_hw, params):
+        target_h, target_w = target_hw
+        temp = np.asarray(temp_matrix, dtype=np.float32)
+        affine = np.asarray(params.get("affine_matrix", []), dtype=np.float64)
+        if affine.shape != (2, 3):
+            raise ValueError("Missing or invalid affine_matrix in alignment params")
+        finite = temp[np.isfinite(temp)]
+        fill_value = float(np.min(finite)) if finite.size else 0.0
+        return cv2.warpAffine(
+            temp,
+            affine,
+            (target_w, target_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=fill_value,
+        )
+
+    @classmethod
+    def transform_valid_mask(cls, src_shape_hw, target_hw, params):
+        src_h, src_w = src_shape_hw
+        target_h, target_w = target_hw
+        affine = np.asarray(params.get("affine_matrix", []), dtype=np.float64)
+        if affine.shape != (2, 3):
+            raise ValueError("Missing or invalid affine_matrix in alignment params")
+        src = np.ones((int(src_h), int(src_w)), dtype=np.uint8)
+        mask = cv2.warpAffine(
+            src,
+            affine,
+            (int(target_w), int(target_h)),
+            flags=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        return mask
+
+    def accept(self):
+        if self._affine is None:
+            QMessageBox.warning(self, "Alignment not computed", "Press 'Align' first, then validate with OK.")
+            return
+        super().accept()
+
+    def get_params(self):
+        if self._affine is None:
+            return {}
+        return {"affine_matrix": self._affine.tolist()}
+
+
 class DialogSelectImages(QtWidgets.QDialog):
     def __init__(self, img_list, preselect_indices=None, parent=None):
         super().__init__(parent)
@@ -2382,6 +2832,15 @@ class Meas3dDialog_simple(QtWidgets.QDialog):
         pass
 
     def surface_from_image_matplot(self, colormap, n_colors, col_low, col_high):
+        self.data = np.asarray(self.data, dtype=np.float32)
+        if self.data.size == 0:
+            return
+        # Replace invalid values for stable 3D rendering.
+        if not np.all(np.isfinite(self.data)):
+            finite = self.data[np.isfinite(self.data)]
+            fill = float(np.nanmean(finite)) if finite.size else 0.0
+            self.data = np.nan_to_num(self.data, nan=fill, posinf=fill, neginf=fill)
+
         # Step 1: Resize data if any dimension is greater than 100
         max_dim = 100  # Set the maximum dimension size
 
@@ -2414,7 +2873,12 @@ class Meas3dDialog_simple(QtWidgets.QDialog):
         # Adjust the axis limits to match the aspect ratio of the data
         self.ax.set_xlim(0, self.data.shape[0])
         self.ax.set_ylim(0, self.data.shape[1])
-        self.ax.set_zlim(np.min(self.data), np.max(self.data))
+        z_min = float(np.min(self.data))
+        z_max = float(np.max(self.data))
+        if z_max <= z_min:
+            eps = max(1e-3, abs(z_min) * 1e-6)
+            z_max = z_min + eps
+        self.ax.set_zlim(z_min, z_max)
 
         self.ax.set_xticks([])  # Remove X-axis ticks
         self.ax.set_yticks([])  # Remove Y-axis ticks
@@ -2423,15 +2887,16 @@ class Meas3dDialog_simple(QtWidgets.QDialog):
 
         # Calculate the Z scaling factor to match the maximum extent of the X or Y axis
         max_data_dim = max(self.data.shape[0], self.data.shape[1])
-        z_extent = np.max(self.data) - np.min(self.data)
+        z_extent = float(z_max - z_min)
 
-        if z_extent != 0:  # To prevent division by zero if data is constant
+        if z_extent > 0:  # To prevent division by zero if data is constant
             z_scaling_factor = max_data_dim / z_extent
         else:
-            z_scaling_factor = 1  # Default to 1 if no variation in data
+            z_scaling_factor = 1
 
         # Set the box aspect ratio to ensure Z-axis matches the X and Y axes proportionally
-        self.ax.set_box_aspect((self.data.shape[0], self.data.shape[1], z_scaling_factor * z_extent))
+        z_aspect = max(1e-3, z_scaling_factor * z_extent)
+        self.ax.set_box_aspect((self.data.shape[0], self.data.shape[1], z_aspect))
 
         # Step 6: Draw the figure
         self.matplot_c.figure.canvas.draw_idle()
@@ -2479,6 +2944,15 @@ class Meas3dDialog(QtWidgets.QDialog):
         pass
 
     def surface_from_image_matplot(self, colormap, n_colors, col_low, col_high):
+        self.data = np.asarray(self.data, dtype=np.float32)
+        if self.data.size == 0:
+            return
+        # Replace invalid values for stable 3D rendering.
+        if not np.all(np.isfinite(self.data)):
+            finite = self.data[np.isfinite(self.data)]
+            fill = float(np.nanmean(finite)) if finite.size else 0.0
+            self.data = np.nan_to_num(self.data, nan=fill, posinf=fill, neginf=fill)
+
         # Step 1: Resize data if any dimension is greater than 100
         max_dim = 100  # Set the maximum dimension size
 
@@ -2511,7 +2985,12 @@ class Meas3dDialog(QtWidgets.QDialog):
         # Adjust the axis limits to match the aspect ratio of the data
         self.ax.set_xlim(0, self.data.shape[0])
         self.ax.set_ylim(0, self.data.shape[1])
-        self.ax.set_zlim(np.min(self.data), np.max(self.data))
+        z_min = float(np.min(self.data))
+        z_max = float(np.max(self.data))
+        if z_max <= z_min:
+            eps = max(1e-3, abs(z_min) * 1e-6)
+            z_max = z_min + eps
+        self.ax.set_zlim(z_min, z_max)
 
         self.ax.set_xticks([])  # Remove X-axis ticks
         self.ax.set_yticks([])  # Remove Y-axis ticks
@@ -2520,15 +2999,16 @@ class Meas3dDialog(QtWidgets.QDialog):
 
         # Calculate the Z scaling factor to match the maximum extent of the X or Y axis
         max_data_dim = max(self.data.shape[0], self.data.shape[1])
-        z_extent = np.max(self.data) - np.min(self.data)
+        z_extent = float(z_max - z_min)
 
-        if z_extent != 0:  # To prevent division by zero if data is constant
+        if z_extent > 0:
             z_scaling_factor = max_data_dim / z_extent
         else:
-            z_scaling_factor = 1  # Default to 1 if no variation in data
+            z_scaling_factor = 1
 
         # Set the box aspect ratio to ensure Z-axis matches the X and Y axes proportionally
-        self.ax.set_box_aspect((self.data.shape[0], self.data.shape[1], z_scaling_factor * z_extent))
+        z_aspect = max(1e-3, z_scaling_factor * z_extent)
+        self.ax.set_box_aspect((self.data.shape[0], self.data.shape[1], z_aspect))
 
         # Step 6: Draw the figure
         self.matplot_c.figure.canvas.draw_idle()

@@ -16,6 +16,7 @@ from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtWidgets import QGraphicsEllipseItem, QGraphicsTextItem
 from PyQt6.QtGui import QImage, QPainter, QPixmap
 import subprocess
+from types import SimpleNamespace
 from tools import thermal_tools as tt
 
 
@@ -42,8 +43,18 @@ def cv_read_all_path(path):
     """
     Allows reading image from any kind of unicode character (useful for french accents, for example)
     """
-    img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
-    return img
+    if not path:
+        return None
+    try:
+        if not os.path.exists(path):
+            return None
+        data = np.fromfile(path, dtype=np.uint8)
+        if data.size == 0:
+            return None
+        img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+        return img
+    except Exception:
+        return None
 
 
 def cv_write_all_path(img, path, extension='PNG'):
@@ -766,6 +777,149 @@ class ProcessedIm:
         canvas.draw()
 
 
+class OrthoProcessedIm(ProcessedIm):
+    """Processed image model for orthomosaic imports without DJI radiometric parsing."""
+
+    def __init__(self, thermal_path, rgb_path, temp_matrix_c, georeferenced=False, valid_mask=None):
+        temp_matrix_c = np.asarray(temp_matrix_c, dtype=np.float32)
+        if temp_matrix_c.ndim != 2:
+            raise ValueError("Ortho temperature matrix must be 2D")
+
+        h, w = temp_matrix_c.shape[:2]
+        dummy_model = SimpleNamespace(
+            zoom=1.0,
+            x_offset=0.0,
+            y_offset=0.0,
+            extend=1.0,
+            dim_undis_ir=(w, h),
+        )
+
+        super().__init__(
+            thermal_path,
+            rgb_path,
+            rgb_path,
+            undistorder_ir=None,
+            drone_model=dummy_model,
+            delayed_compute=True,
+            zoom=1.0,
+            x_offset=0.0,
+            y_offset=0.0,
+            extend=1.0,
+        )
+
+        self.is_ortho = True
+        self.ortho_georeferenced = bool(georeferenced)
+        self.raw_data = temp_matrix_c
+        self.raw_data_undis = temp_matrix_c
+        if valid_mask is None:
+            self.ortho_valid_mask = np.ones((h, w), dtype=np.uint8)
+        else:
+            vm = np.asarray(valid_mask, dtype=np.uint8)
+            if vm.shape[:2] != (h, w):
+                vm = cv2.resize(vm, (w, h), interpolation=cv2.INTER_NEAREST)
+            self.ortho_valid_mask = vm
+        self.dim_undis_ir = (w, h)
+        self.tmin = float(np.nanmin(temp_matrix_c))
+        self.tmax = float(np.nanmax(temp_matrix_c))
+        self.tmin_shown = self.tmin
+        self.tmax_shown = self.tmax
+        self.has_data = True
+
+    def ensure_data_loaded(self, reset_shown_values=True):
+        if self.raw_data is None:
+            raise ValueError("Ortho image has no thermal data")
+        # Keep behavior close to ProcessedIm: avoid recomputing global extrema
+        # on every call for very large orthomosaics.
+        if not self.has_data:
+            self.tmin = float(np.nanmin(self.raw_data))
+            self.tmax = float(np.nanmax(self.raw_data))
+            if reset_shown_values:
+                self.tmin_shown = self.tmin
+                self.tmax_shown = self.tmax
+        self.has_data = True
+
+    def update_data_from_param(self, new_params, reset_shown_values=True):
+        # Orthomosaic mode has no DJI radiometric recomputation.
+        self.thermal_param = new_params
+        self.ensure_data_loaded(reset_shown_values=reset_shown_values)
+
+    def update_temperature_histogram(self, canvas, bins=50, temp_unit='C'):
+        if canvas is None or not hasattr(canvas, 'ax'):
+            return
+
+        ax = canvas.ax
+        fig = ax.figure
+        ax.clear()
+
+        data = np.asarray(self.raw_data, dtype=np.float32)
+        if data.size == 0:
+            canvas.draw()
+            return
+
+        # Downsample strongly for huge orthomosaics to keep UI responsive.
+        max_samples = 1_000_000
+        stride = max(1, int(np.sqrt(data.size / max_samples)))
+        data_view = data[::stride, ::stride]
+        finite_mask = np.isfinite(data_view)
+        vm = getattr(self, "ortho_valid_mask", None)
+        if vm is not None:
+            vm = np.asarray(vm)
+            if vm.shape[:2] != self.raw_data.shape[:2]:
+                vm = cv2.resize(vm.astype(np.uint8), (self.raw_data.shape[1], self.raw_data.shape[0]),
+                                interpolation=cv2.INTER_NEAREST)
+            vm_view = vm[::stride, ::stride] > 0
+            finite_mask = finite_mask & vm_view
+
+        finite = data_view[finite_mask]
+        if finite.size == 0:
+            canvas.draw()
+            return
+
+        tmin = float(self.tmin_shown)
+        tmax = float(self.tmax_shown)
+        if not np.isfinite(tmin):
+            tmin = float(np.nanmin(finite))
+        if not np.isfinite(tmax):
+            tmax = float(np.nanmax(finite))
+        if tmax <= tmin:
+            # Keep histogram robust for constant or nearly constant orthos.
+            eps = max(1e-6, abs(tmin) * 1e-6)
+            tmax = tmin + eps
+        temp_clipped = np.clip(finite, tmin, tmax).flatten()
+
+        from matplotlib import cm
+        if self.colormap in tt.LIST_CUSTOM_NAMES:
+            all_cmaps = tt.get_all_custom_cmaps(self.n_colors)
+            cmap = all_cmaps[self.colormap]
+        else:
+            cmap = cm.get_cmap(self.colormap, self.n_colors)
+
+        counts, bin_edges = np.histogram(temp_clipped, bins=bins, range=(tmin, tmax))
+        if counts.max() > 0:
+            counts = counts / counts.max()
+        bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+        bar_heights = bin_edges[1:] - bin_edges[:-1]
+
+        for count, center, height in zip(counts, bin_centers, bar_heights):
+            norm_val = (center - tmin) / max(1e-9, (tmax - tmin))
+            color = cmap(np.clip(norm_val, 0, 1))
+            ax.barh(y=center, width=count, height=height, color=color, edgecolor='none')
+
+        ax.set_xlim(0, 1)
+        ax.set_ylim(tmin, tmax)
+        ticks = np.linspace(tmin, tmax, 5)
+        if temp_unit == 'F':
+            labels = [f"{(t * 9.0 / 5.0 + 32.0):.2f}°F" for t in ticks]
+        else:
+            labels = [f"{t:.2f}°C" for t in ticks]
+        ax.set_yticks(ticks)
+        ax.set_yticklabels(labels, fontsize=7)
+        ax.grid(True, axis='y', linestyle='--', linewidth=0.3, alpha=0.4)
+
+        fig.tight_layout()
+        canvas.draw()
+
+
 # MEASUREMENTS CLASSES _____________________________________
 class PointMeas:
     def __init__(self, qpoint):
@@ -816,11 +970,11 @@ class LineMeas:
         self.tmax = 0
         self.tmean = 0
 
-    def compute_data(self, raw_data):
+    def compute_data(self, raw_data, scale_x=1.0, scale_y=1.0):
         start_point = self.main_item.line().p1()
         end_point = self.main_item.line().p2()
-        P1 = np.array([start_point.x(), start_point.y()])
-        P2 = np.array([end_point.x(), end_point.y()])
+        P1 = np.array([start_point.x() * scale_x, start_point.y() * scale_y])
+        P2 = np.array([end_point.x() * scale_x, end_point.y() * scale_y])
 
         imageH, imageW = raw_data.shape
         P1X, P1Y = P1
@@ -831,7 +985,7 @@ class LineMeas:
         dXa, dYa = np.abs(dX), np.abs(dY)
 
         # Determine the number of steps
-        num_steps = int(np.maximum(dXa, dYa))
+        num_steps = max(1, int(np.maximum(dXa, dYa)))
 
         # Initialize the buffer
         itbuffer = np.empty((num_steps, 3), dtype=np.float32)
@@ -962,19 +1116,24 @@ class RectMeas:
         p1 = coords[0]
         p2 = coords[1]
 
-        raw_h, raw_w = raw_data.shape[:2]
-        x1, y1, x2, y2 = self._normalized_clipped_rect(p1, p2, raw_w, raw_h)
+        cv_ir = cv_read_all_path(ir_path)
+        if cv_ir is None or cv_ir.size == 0:
+            return np.empty((0, 0, 3), dtype=np.uint8), None
+        h_ir, w_ir = cv_ir.shape[:2]
 
-        # crop data to last rectangle
+        raw_h, raw_w = raw_data.shape[:2]
+        sx = float(raw_w) / float(max(1, w_ir))
+        sy = float(raw_h) / float(max(1, h_ir))
+        p1_raw = QPointF(p1.x() * sx, p1.y() * sy)
+        p2_raw = QPointF(p2.x() * sx, p2.y() * sy)
+        x1, y1, x2, y2 = self._normalized_clipped_rect(p1_raw, p2_raw, raw_w, raw_h)
+
+        # crop thermal raw ROI
         if x2 <= x1 or y2 <= y1:
             self.data_roi = np.empty((0, 0), dtype=raw_data.dtype)
             return np.empty((0, 0, 3), dtype=np.uint8), None
         self.data_roi = raw_data[y1:y2, x1:x2]
 
-        cv_ir = cv_read_all_path(ir_path)
-        if cv_ir is None or cv_ir.size == 0:
-            return np.empty((0, 0, 3), dtype=np.uint8), None
-        h_ir, w_ir = cv_ir.shape[:2]
         ir_x1, ir_y1, ir_x2, ir_y2 = self._normalized_clipped_rect(p1, p2, w_ir, h_ir)
         roi_ir = cv_ir[ir_y1:ir_y2, ir_x1:ir_x2]
 
@@ -982,6 +1141,9 @@ class RectMeas:
         p2 = (p2.x(), p2.y())
 
         if self.has_rgb:
+            if not rgb_path or not os.path.isabs(rgb_path) or not os.path.exists(rgb_path):
+                roi_rgb = np.empty((0, 0, 3), dtype=np.uint8)
+                return roi_ir, roi_rgb
             cv_rgb = cv_read_all_path(rgb_path)
             if cv_rgb is None or cv_rgb.size == 0:
                 roi_rgb = np.empty((0, 0, 3), dtype=np.uint8)
@@ -1012,15 +1174,27 @@ class RectMeas:
         return '°F' if unit == 'F' else '°C'
 
     def compute_highlights(self, temp_unit='C'):
-        self.tmax = np.amax(self.data_roi)
-        self.tmin = np.amin(self.data_roi)
-        self.tmean = np.mean(self.data_roi)
-        self.tstd = np.std(self.data_roi)
+        data = np.asarray(self.data_roi, dtype=np.float32)
+        finite = data[np.isfinite(data)]
+        if finite.size == 0:
+            self.tmin = 0.0
+            self.tmax = 0.0
+            self.tmean = 0.0
+            self.tstd = 0.0
+        else:
+            self.tmax = float(np.max(finite))
+            self.tmin = float(np.min(finite))
+            self.tmean = float(np.mean(finite))
+            self.tstd = float(np.std(finite))
 
         self.area = self.data_roi.shape[0] * self.data_roi.shape[1]
 
         # normalized data
-        self.th_norm = (self.data_roi - self.tmin) / (self.tmax - self.tmin)
+        denom = self.tmax - self.tmin
+        if denom <= 0:
+            self.th_norm = np.zeros_like(data, dtype=np.float32)
+        else:
+            self.th_norm = (data - self.tmin) / denom
 
         suffix = self._unit_suffix(temp_unit)
         highlights = [

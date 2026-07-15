@@ -26,8 +26,14 @@ import json
 import copy
 import time
 import hashlib
+import cv2
+import numpy as np
 from pathlib import Path
 from multiprocessing import freeze_support
+from PIL import Image
+from matplotlib import cm as mpl_cm
+import matplotlib.colors as mpl_colors
+from matplotlib import colormaps as mpl_colormaps
 
 # Custom libraries
 import widgets as wid
@@ -275,6 +281,7 @@ class DroneIrWindow(QMainWindow):
 
             self._rearrange_docks()
             self._enable_scroll_for_docks()
+            self._setup_ortho_action()
 
             # Set up range slider
             self.range_slider = wid.QRangeSlider(tt.COLORMAPS[0])
@@ -329,6 +336,15 @@ class DroneIrWindow(QMainWindow):
         except Exception as e:
             error(f"Failed to initialize UI components: {str(e)}")
             raise ThermogramError("Failed to initialize UI components") from e
+
+    def _setup_ortho_action(self) -> None:
+        """Create and place orthomosaic loading action in File menu/toolbar."""
+        self.actionLoad_orthomosaic = QAction("Load Ortho Folder", self)
+        self.actionLoad_orthomosaic.setToolTip("Load RGB + thermal orthomosaic pair")
+        if hasattr(self, "menuFile") and self.menuFile is not None:
+            self.menuFile.insertAction(self.actionSave_Image, self.actionLoad_orthomosaic)
+        if hasattr(self, "toolBar") and self.toolBar is not None:
+            self.toolBar.insertAction(self.actionReset_all, self.actionLoad_orthomosaic)
 
     def _enable_scroll_for_docks(self) -> None:
         """Wrap each dock content in a scroll area for small screens."""
@@ -559,6 +575,11 @@ class DroneIrWindow(QMainWindow):
             self.hist_canvas = None
 
             self.current_view = 0
+            self.is_ortho_mode = False
+            self.ortho_georeferenced = False
+            self.ortho_aligned_same_resolution = True
+            self._views_default = copy.deepcopy(VIEWS)
+            self._views_ortho = [v for i, v in enumerate(VIEWS) if i != 2]
 
             # Temperature display unit ('C' or 'F')
             self.temp_unit = 'C'
@@ -617,6 +638,8 @@ class DroneIrWindow(QMainWindow):
         try:
             # IO actions
             self.actionLoad_folder.triggered.connect(self.load_folder_phase1)
+            if hasattr(self, "actionLoad_orthomosaic"):
+                self.actionLoad_orthomosaic.triggered.connect(self.load_orthomosaic_phase1)
             self.actionReset_all.triggered.connect(self.full_reset)
             self.actionToggle_stylesheet.triggered.connect(self.toggle_stylesheet)
             self.actionOptions.triggered.connect(self.open_options)
@@ -1140,6 +1163,75 @@ class DroneIrWindow(QMainWindow):
     def viz_heatflow(self):
         tt.create_vector_plot(self.work_image)
 
+    def _get_current_rgb_path_for_measurements(self):
+        """Resolve a valid RGB image path for ROI extraction dialogs."""
+        if not self.has_rgb or self.work_image is None:
+            return ''
+
+        candidates = [
+            getattr(self.work_image, "rgb_path", ""),
+            getattr(self.work_image, "rgb_path_original", ""),
+        ]
+
+        for p in candidates:
+            if not p:
+                continue
+            # Accept absolute existing path first.
+            if os.path.isabs(p) and os.path.exists(p):
+                return p
+            # Try resolving relative to main folder.
+            if self.main_folder:
+                p2 = os.path.join(self.main_folder, p)
+                if os.path.exists(p2):
+                    return p2
+
+        # Legacy fallback for DJI path arrays.
+        try:
+            idx = int(self.active_image)
+            if 0 <= idx < len(self.rgb_imgs):
+                if self.rgb_folder:
+                    p = os.path.join(self.rgb_folder, self.rgb_imgs[idx])
+                    if os.path.exists(p):
+                        return os.path.abspath(p)
+                if self.main_folder:
+                    p2 = os.path.join(self.main_folder, self.rgb_imgs[idx])
+                    if os.path.exists(p2):
+                        return os.path.abspath(p2)
+        except Exception:
+            pass
+
+        return ''
+
+    def _get_scene_to_raw_scale(self):
+        """Return (sx, sy) mapping from displayed scene pixels to raw thermal pixels."""
+        if self.work_image is None or self.work_image.raw_data_undis is None:
+            return 1.0, 1.0
+        raw_h, raw_w = self.work_image.raw_data_undis.shape[:2]
+        scene_w = scene_h = 0
+
+        try:
+            if hasattr(self.viewer, "scene_image") and self.viewer.scene_image is not None:
+                scene_w = int(self.viewer.scene_image.width())
+                scene_h = int(self.viewer.scene_image.height())
+        except Exception:
+            scene_w = scene_h = 0
+
+        if scene_w <= 0 or scene_h <= 0:
+            try:
+                pm = self.viewer._photo.pixmap() if hasattr(self.viewer, "_photo") else None
+                if pm is not None and not pm.isNull():
+                    scene_w = int(pm.width())
+                    scene_h = int(pm.height())
+            except Exception:
+                pass
+
+        if scene_w <= 0 or scene_h <= 0:
+            return 1.0, 1.0
+
+        sx = float(raw_w) / float(scene_w)
+        sy = float(raw_h) / float(scene_h)
+        return sx, sy
+
     def add_rect_meas(self, rect_item):
         """
         Add a region of interest coming from the rectangle tool
@@ -1150,7 +1242,11 @@ class DroneIrWindow(QMainWindow):
 
         # get image data
         if self.has_rgb:
-            rgb_path = os.path.join(self.rgb_folder, self.rgb_imgs[self.active_image])
+            rgb_path = self._get_current_rgb_path_for_measurements()
+            if not rgb_path:
+                new_rect_annot.has_rgb = False
+            else:
+                new_rect_annot.has_rgb = True
         else:
             rgb_path = ''
             new_rect_annot.has_rgb = False
@@ -1220,7 +1316,8 @@ class DroneIrWindow(QMainWindow):
         new_line_annot = tt.LineMeas(line_item)
 
         # compute stuff
-        new_line_annot.compute_data(self.work_image.raw_data_undis)
+        sx, sy = self._get_scene_to_raw_scale()
+        new_line_annot.compute_data(self.work_image.raw_data_undis, scale_x=sx, scale_y=sy)
         new_line_annot.compute_highlights()
         new_line_annot.create_items(temp_unit=self.temp_unit)
         for item in new_line_annot.spot_items + new_line_annot.text_items:
@@ -1246,7 +1343,11 @@ class DroneIrWindow(QMainWindow):
     def add_point_meas(self, qpointf):
         # create annotation (object)
         new_pt_annot = tt.PointMeas(qpointf)
-        new_pt_annot.temp = self.work_image.raw_data_undis[int(qpointf.y()), int(qpointf.x())]
+        sx, sy = self._get_scene_to_raw_scale()
+        raw_h, raw_w = self.work_image.raw_data_undis.shape[:2]
+        x = int(np.clip(round(qpointf.x() * sx), 0, raw_w - 1))
+        y = int(np.clip(round(qpointf.y() * sy), 0, raw_h - 1))
+        new_pt_annot.temp = self.work_image.raw_data_undis[y, x]
         new_pt_annot.create_items(temp_unit=self.temp_unit)
         self.viewer.add_item_from_annot(new_pt_annot.ellipse_item)
         self.viewer.add_item_from_annot(new_pt_annot.text_item)
@@ -1466,9 +1567,11 @@ class DroneIrWindow(QMainWindow):
 
                     # bring data 3d figure
                     if self.has_rgb:
-                        rgb_path = os.path.join(self.rgb_folder, self.rgb_imgs[self.active_image])
+                        rgb_path = self._get_current_rgb_path_for_measurements()
+                        interest.has_rgb = bool(rgb_path)
                     else:
                         rgb_path = ''
+                        interest.has_rgb = False
 
                     ir_path = self.dest_path_post
                     coords = interest.get_coord_from_item(interest.main_item)
@@ -1704,6 +1807,310 @@ class DroneIrWindow(QMainWindow):
 
             msg_box.exec()
 
+    @staticmethod
+    def _list_ortho_candidates(folder_path):
+        valid_ext = {".tif", ".tiff", ".jpg", ".jpeg", ".png"}
+        out = []
+        for name in sorted(os.listdir(folder_path)):
+            full = os.path.join(folder_path, name)
+            if not os.path.isfile(full):
+                continue
+            ext = os.path.splitext(name)[1].lower()
+            if ext in valid_ext:
+                out.append(name)
+        return out
+
+    @staticmethod
+    def _load_whitehot_or_raw_temperature(path, thermal_type, tmin=None, tmax=None):
+        with Image.open(path) as im:
+            if thermal_type == "white_hot":
+                arr = np.array(im)
+                if arr.ndim == 3:
+                    if arr.shape[2] == 4:
+                        gray = cv2.cvtColor(arr, cv2.COLOR_RGBA2GRAY)
+                    elif arr.shape[2] == 3:
+                        gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+                    else:
+                        gray = arr[..., 0]
+                elif arr.ndim == 2:
+                    gray = arr
+                else:
+                    raise ValueError(f"Unsupported white-hot image dimensions: {arr.shape}")
+                gray = np.asarray(gray, dtype=np.float32)
+                if tmin is None or tmax is None:
+                    raise ValueError("White hot temperature bounds are required")
+                if tmax <= tmin:
+                    raise ValueError("White hot tmax must be greater than tmin")
+                finite = gray[np.isfinite(gray)]
+                if finite.size == 0:
+                    raise ValueError("White-hot image has no finite pixel values")
+                gmin = float(np.min(finite))
+                gmax = float(np.max(finite))
+                if gmax <= gmin:
+                    gray_norm = np.zeros_like(gray, dtype=np.float32)
+                else:
+                    gray_norm = np.clip((gray - gmin) / (gmax - gmin), 0.0, 1.0)
+                return tmin + gray_norm * (tmax - tmin)
+
+            # raw_tiff mode: use numeric TIFF values as temperatures
+            arr = np.array(im)
+            if arr.ndim == 3:
+                arr = arr[..., 0]
+            return np.asarray(arr, dtype=np.float32)
+
+    @staticmethod
+    def _temp_matrix_to_preview_gray(temp_matrix):
+        mat = np.asarray(temp_matrix, dtype=np.float32)
+        if mat.size == 0:
+            return np.zeros((32, 32), dtype=np.uint8)
+        lo = float(np.nanmin(mat))
+        hi = float(np.nanmax(mat))
+        if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
+            return np.zeros(mat.shape[:2], dtype=np.uint8)
+        norm = np.clip((mat - lo) / (hi - lo), 0.0, 1.0)
+        return np.asarray(norm * 255.0, dtype=np.uint8)
+
+    def _get_display_safe_path(self, src_path, cache_tag, max_dim=2048):
+        """Return a downscaled display-safe image path for huge rasters."""
+        if not src_path or not os.path.exists(src_path):
+            return src_path
+        if not self.is_ortho_mode:
+            return src_path
+
+        try:
+            cv_img = cv2.imread(src_path, cv2.IMREAD_UNCHANGED)
+            if cv_img is None:
+                return src_path
+            if cv_img.ndim == 2:
+                h, w = cv_img.shape
+            else:
+                h, w = cv_img.shape[:2]
+            if max(h, w) <= max_dim:
+                return src_path
+
+            cache_path = os.path.join(self.preview_folder, f"{cache_tag}_display_{max_dim}.jpg")
+            if os.path.exists(cache_path):
+                return cache_path
+
+            scale = float(max_dim) / float(max(h, w))
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            resized = cv2.resize(cv_img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            cv2.imwrite(cache_path, resized)
+            self._preview_cache_files.append(cache_path)
+            return cache_path
+        except Exception:
+            return src_path
+
+    def _render_ortho_preview(self, img, dest_path, max_dim=2048):
+        """Render fast display preview for orthomosaic thermal view."""
+        raw = np.asarray(img.raw_data_undis, dtype=np.float32)
+        if raw.ndim != 2 or raw.size == 0:
+            return False
+
+        h, w = raw.shape[:2]
+        if max(h, w) > max_dim:
+            scale = float(max_dim) / float(max(h, w))
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            raw_small = cv2.resize(raw, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        else:
+            raw_small = raw
+
+        finite = np.isfinite(raw_small)
+        valid_mask = getattr(img, "ortho_valid_mask", None)
+        if valid_mask is not None:
+            vm = np.asarray(valid_mask)
+            if vm.shape[:2] != raw.shape[:2]:
+                vm = cv2.resize(vm.astype(np.uint8), (raw.shape[1], raw.shape[0]), interpolation=cv2.INTER_NEAREST)
+            if raw_small.shape[:2] != vm.shape[:2]:
+                vm = cv2.resize(vm.astype(np.uint8), (raw_small.shape[1], raw_small.shape[0]), interpolation=cv2.INTER_NEAREST)
+            finite = finite & (vm > 0)
+        if not np.any(finite):
+            return False
+        finite_vals = raw_small[finite]
+
+        tmin = float(getattr(img, "tmin_shown", np.nanmin(finite_vals)))
+        tmax = float(getattr(img, "tmax_shown", np.nanmax(finite_vals)))
+        if not np.isfinite(tmin):
+            tmin = float(np.nanmin(finite_vals))
+        if not np.isfinite(tmax):
+            tmax = float(np.nanmax(finite_vals))
+        if tmax <= tmin:
+            tmax = tmin + 1e-6
+
+        norm = (raw_small - tmin) / (tmax - tmin)
+        n_colors = max(2, int(getattr(img, "n_colors", 256)))
+        cmap_name = getattr(img, "colormap", "inferno")
+        if cmap_name in tt.LIST_CUSTOM_NAMES:
+            cmap = tt.get_all_custom_cmaps(n_colors)[cmap_name]
+        else:
+            base_cmap = mpl_colormaps.get_cmap(cmap_name)
+            cmap = base_cmap.resampled(n_colors) if hasattr(base_cmap, "resampled") else mpl_cm.get_cmap(cmap_name, n_colors)
+
+        rgb = np.asarray(cmap(np.clip(norm, 0.0, 1.0))[..., :3] * 255.0, dtype=np.uint8)
+        rgb[~finite] = np.array([255, 255, 255], dtype=np.uint8)
+
+        low_color = getattr(img, "user_lim_col_low", "c")
+        high_color = getattr(img, "user_lim_col_high", "c")
+        if low_color != 'c':
+            c = np.asarray(mpl_colors.to_rgb(low_color), dtype=np.float32) * 255.0
+            rgb[norm < 0.0] = c.astype(np.uint8)
+        if high_color != 'c':
+            c = np.asarray(mpl_colors.to_rgb(high_color), dtype=np.float32) * 255.0
+            rgb[norm > 1.0] = c.astype(np.uint8)
+
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        ok = cv2.imwrite(dest_path, bgr)
+        if ok:
+            self._preview_cache_files.append(dest_path)
+        return bool(ok)
+
+    def load_orthomosaic_phase1(self):
+        """Load one RGB ortho + one thermal ortho and create ortho-mode project."""
+        if self.images:
+            qm = QMessageBox
+            reply = qm.question(
+                self,
+                "",
+                "Are you sure? It will create a new project",
+                qm.StandardButton.Yes | qm.StandardButton.No,
+            )
+            if reply == qm.StandardButton.Yes:
+                self.full_reset()
+            else:
+                return
+
+        folder = str(QFileDialog.getExistingDirectory(self, "Select orthomosaic directory"))
+        if not folder:
+            return
+
+        candidates = self._list_ortho_candidates(folder)
+        if len(candidates) < 2:
+            QMessageBox.warning(self, "Invalid folder", "Select a folder with at least two ortho images.")
+            return
+
+        import_dialog = dia.OrthoImportDialog(folder, candidates, parent=self)
+        if not import_dialog.exec():
+            return
+        opts = import_dialog.get_options()
+
+        rgb_path = opts["rgb_path"]
+        thermal_path = opts["thermal_path"]
+        cv_rgb = tt.cv_read_all_path(rgb_path)
+        if cv_rgb is None or cv_rgb.size == 0:
+            QMessageBox.warning(self, "Invalid RGB", "Could not read selected RGB orthomosaic.")
+            return
+
+        try:
+            temp_matrix = self._load_whitehot_or_raw_temperature(
+                thermal_path,
+                opts["thermal_type"],
+                opts["white_hot_tmin"],
+                opts["white_hot_tmax"],
+            )
+        except Exception as e:
+            QMessageBox.warning(self, "Invalid thermal ortho", f"Could not parse thermal orthomosaic:\n{e}")
+            return
+
+        rgb_h, rgb_w = cv_rgb.shape[:2]
+        valid_mask = np.ones((rgb_h, rgb_w), dtype=np.uint8)
+        if opts["aligned_same_resolution"]:
+            if temp_matrix.shape[:2] != (rgb_h, rgb_w):
+                temp_matrix = cv2.resize(temp_matrix, (rgb_w, rgb_h), interpolation=cv2.INTER_LINEAR)
+            valid_mask = np.ones((rgb_h, rgb_w), dtype=np.uint8)
+        else:
+            thermal_preview = self._temp_matrix_to_preview_gray(temp_matrix)
+            align_dialog = dia.OrthoAlignmentDialog(cv_rgb, thermal_preview, parent=self)
+            if not align_dialog.exec():
+                return
+            params = align_dialog.get_params()
+            src_th_shape = temp_matrix.shape[:2]
+            temp_matrix = dia.OrthoAlignmentDialog.transform_temperature_matrix(
+                temp_matrix,
+                (rgb_h, rgb_w),
+                params,
+            )
+            valid_mask = dia.OrthoAlignmentDialog.transform_valid_mask(
+                src_th_shape,
+                (rgb_h, rgb_w),
+                params,
+            )
+
+        # Build project folders for consistent outputs/caches.
+        self.main_folder = folder
+        self.app_folder = get_next_available_folder(self.main_folder)
+        self.json_file = os.path.join(self.app_folder, 'data.json')
+        self.original_th_img_folder = os.path.join(self.app_folder, ORIGIN_TH_FOLDER)
+        self.rgb_crop_img_folder = os.path.join(self.app_folder, RGB_CROPPED_FOLDER)
+        self.custom_images_folder = os.path.join(self.app_folder, CUSTOM_IMAGES_FOLDER)
+        self.preview_folder = os.path.join(self.app_folder, 'preview')
+        for p in (
+            self.app_folder,
+            self.original_th_img_folder,
+            self.rgb_crop_img_folder,
+            self.custom_images_folder,
+            self.preview_folder,
+        ):
+            os.makedirs(p, exist_ok=True)
+
+        self.write_json({
+            "Project type": "orthomosaic",
+            "rgb_path": rgb_path,
+            "thermal_path": thermal_path,
+            "aligned_same_resolution": opts["aligned_same_resolution"],
+            "georeferenced": opts["georeferenced"],
+            "thermal_type": opts["thermal_type"],
+            "white_hot_tmin": opts["white_hot_tmin"],
+            "white_hot_tmax": opts["white_hot_tmax"],
+        })
+
+        image = tt.OrthoProcessedIm(
+            thermal_path,
+            rgb_path,
+            temp_matrix,
+            georeferenced=opts["georeferenced"],
+            valid_mask=valid_mask,
+        )
+
+        self.is_ortho_mode = True
+        self.ortho_georeferenced = bool(opts["georeferenced"])
+        self.ortho_aligned_same_resolution = bool(opts["aligned_same_resolution"])
+        self.has_rgb = True
+        self.images = [image]
+        self.work_image = image
+        self.active_image = 0
+        self.ir_imgs = [os.path.basename(thermal_path)]
+        self.rgb_imgs = [os.path.basename(rgb_path)]
+        self.n_imgs = 1
+        self.list_ir_paths = [thermal_path]
+        self.list_rgb_paths = [rgb_path]
+        self.list_z_paths = []
+
+        if self.hist_canvas is None:
+            self.hist_canvas = self.work_image.create_temperature_histogram_canvas()
+            self.layout_histo.addWidget(self.hist_canvas)
+
+        tmin, tmax, tmin_shown, tmax_shown = self.work_image.get_temp_data()
+        self.lineEdit_min_temp.setText(str(round(self.display_temp(tmin_shown), 2)))
+        self.lineEdit_max_temp.setText(str(round(self.display_temp(tmax_shown), 2)))
+        self.range_slider.setMinimum(int(self.display_temp(tmin) * 100))
+        self.range_slider.setMaximum(int(self.display_temp(tmax) * 100))
+        self.range_slider.setLowerValue(self.display_temp(tmin_shown) * 100)
+        self.range_slider.setUpperValue(self.display_temp(tmax_shown) * 100)
+
+        self.update_combo_view()
+        self.comboBox_img.clear()
+        icon = QIcon()
+        pixmap = QPixmap(rgb_path)
+        if not pixmap.isNull():
+            icon = QIcon(pixmap.scaled(64, 48, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        self.comboBox_img.addItem(icon, os.path.basename(thermal_path))
+        self.comboBox_view.setCurrentIndex(0)
+        self.load_folder_phase2(skip_update_list=True)
+        self.update_img_preview(refresh_dual=True)
+        self.update_progress(nb=100, text="Status: Orthomosaic loaded")
+
     def load_folder_phase1(self):
         """Open a folder dialog and initiate the folder loading process.
 
@@ -1732,6 +2139,7 @@ class DroneIrWindow(QMainWindow):
         # Detect and organize images
         if not folder == '':  # if user cancel selection, stop function
             t_total = _PerfTimer("load_folder_phase1")
+            self.is_ortho_mode = False
             self.main_folder = folder
             self.app_folder = get_next_available_folder(self.main_folder)
 
@@ -1815,7 +2223,7 @@ class DroneIrWindow(QMainWindow):
 
                     worker_1.signals.finished.connect(_on_mini_done)
 
-    def load_folder_phase2(self):
+    def load_folder_phase2(self, skip_update_list=False):
         """Execute phase 2 of folder loading process for thermal images.
 
         Handles the second phase of loading a new folder of thermal images,
@@ -1823,27 +2231,30 @@ class DroneIrWindow(QMainWindow):
         controls.
         """
 
-        t_phase2 = _PerfTimer("load_folder_phase2")
-        # Get list to main window
-        t_list = _PerfTimer("update_img_list")
-        self.update_img_list()
-        t_list.stop()
-        self.viewer.fitInView()
-        t_phase2.stop()
+        if not skip_update_list:
+            t_phase2 = _PerfTimer("load_folder_phase2")
+            # Get list to main window
+            t_list = _PerfTimer("update_img_list")
+            self.update_img_list()
+            t_list.stop()
+            self.viewer.fitInView()
+            t_phase2.stop()
 
         # Activate buttons and options
 
         #   dock widgets
         self.lineEdit_max_temp.setEnabled(True)
         self.lineEdit_min_temp.setEnabled(True)
-        self.lineEdit_distance.setEnabled(True)
-        self.lineEdit_emissivity.setEnabled(True)
-        self.lineEdit_refl_temp.setEnabled(True)
+        self.lineEdit_distance.setEnabled(not self.is_ortho_mode)
+        self.lineEdit_emissivity.setEnabled(not self.is_ortho_mode)
+        self.lineEdit_refl_temp.setEnabled(not self.is_ortho_mode)
         self.pushButton_estimate.setEnabled(True)
-        self.pushButton_adjust_refl_temp.setEnabled(True)
-        self.pushButton_apply_radio_all.setEnabled(True)
+        self.pushButton_adjust_refl_temp.setEnabled(not self.is_ortho_mode)
+        self.pushButton_apply_radio_all.setEnabled(not self.is_ortho_mode)
         self.pushButton_reset_range.setEnabled(True)
         self.pushButton_optimhisto.setEnabled(True)
+        if hasattr(self, "checkBox_keep_radiometric"):
+            self.checkBox_keep_radiometric.setEnabled(not self.is_ortho_mode)
 
         self.comboBox_palette.setEnabled(True)
         self.lineEdit_colors.setEnabled(True)
@@ -1875,9 +2286,11 @@ class DroneIrWindow(QMainWindow):
         self.actionLine_meas.setEnabled(True)
         self.action3D_temperature.setEnabled(True)
         self.actionFind_maxima.setEnabled(True)
-        self.actionProcess_all.setEnabled(True)
+        self.actionProcess_all.setEnabled(not self.is_ortho_mode)
         self.actionCreate_anim.setEnabled(True)
         self.actionSave_Image.setEnabled(True)
+        self.actionCreate_Report.setEnabled(not self.is_ortho_mode)
+        self.actionGlobal_refl_adjust.setEnabled(not self.is_ortho_mode)
 
         if hasattr(self, "actionFlight_map"):
             self.actionFlight_map.setEnabled(True)
@@ -1887,7 +2300,7 @@ class DroneIrWindow(QMainWindow):
             self.checkBox_edges.setEnabled(True)
             self.pushButton_edge_options.setEnabled(True)
             self.actionCompose.setEnabled(True)
-            self.pushButton_match.setEnabled(True)
+            self.pushButton_match.setEnabled(not self.is_ortho_mode)
             self.tab_2.setEnabled(True)
             self.actionDetect_object.setEnabled(True)
 
@@ -2259,6 +2672,7 @@ class DroneIrWindow(QMainWindow):
                 if dialog.checkBox_exp_side.isChecked():
                     list_rgb_export.append('SIDE_BY_SIDE')
                 include_legend = dialog.checkBox_legend.isChecked()
+                remove_exif = dialog.checkBox.isChecked() if hasattr(dialog, "checkBox") else False
 
                 # Determining file format
                 format_idx = dialog.comboBox_img_format.currentIndex()
@@ -2393,10 +2807,12 @@ class DroneIrWindow(QMainWindow):
         self.actionFind_maxima.setEnabled(False)
         self.actionProcess_all.setEnabled(False)
         self.actionCreate_anim.setEnabled(False)
+        self.actionCreate_Report.setEnabled(False)
         self.actionSave_Image.setEnabled(False)
         self.actionCompose.setEnabled(False)
         self.actionDetect_object.setEnabled(False)
         self.actionHand_selector.setEnabled(False)
+        self.actionGlobal_refl_adjust.setEnabled(False)
 
         if hasattr(self, 'checkBox_edges'):
             self.checkBox_edges.setEnabled(False)
@@ -2494,6 +2910,12 @@ class DroneIrWindow(QMainWindow):
         """Return RGB crop path according to selected resolution mode."""
         if self.work_image is None:
             return ''
+        if self.is_ortho_mode:
+            return self._get_display_safe_path(
+                self.work_image.rgb_path,
+                cache_tag=f"ortho_rgb_{self.active_image}",
+                max_dim=2048,
+            )
 
         use_full_res = (
             hasattr(self, "comboBox_dual_rgb_resolution")
@@ -2671,7 +3093,10 @@ class DroneIrWindow(QMainWindow):
             self.add_point_meas(point)
 
     def update_combo_view(self):
-        self._view_list = copy.deepcopy(VIEWS)
+        if self.is_ortho_mode:
+            self._view_list = copy.deepcopy(self._views_ortho)
+        else:
+            self._view_list = copy.deepcopy(self._views_default)
         print(self._view_list)
         for i in range(self.work_image.nb_custom_imgs):
             self._view_list.append(f'Custom_img_{i + 1}')
@@ -2916,8 +3341,11 @@ class DroneIrWindow(QMainWindow):
         dest_path_post = os.path.join(self.preview_folder, f'preview_post_{self.active_image}_{key}.PNG')
 
         if not os.path.exists(dest_path_post):
-            tt.process_raw_data(img, dest_path_post, edges=self.edges, edge_params=edge_params)
-            self._preview_cache_files.append(dest_path_post)
+            if self.is_ortho_mode and not self.edges:
+                self._render_ortho_preview(img, dest_path_post, max_dim=2048)
+            else:
+                tt.process_raw_data(img, dest_path_post, edges=self.edges, edge_params=edge_params)
+                self._preview_cache_files.append(dest_path_post)
 
             # Keep preview cache bounded to avoid filling disk
             max_cached = 40
@@ -2931,8 +3359,14 @@ class DroneIrWindow(QMainWindow):
 
         self.range_slider.setHandleColorsFromColormap(self.work_image.colormap)
 
+        display_ir_path = self._get_display_safe_path(
+            dest_path_post,
+            cache_tag=f"ortho_ir_{self.active_image}_{key}",
+            max_dim=2048,
+        )
+
         # set photo
-        self.viewer.setPhoto(QPixmap(dest_path_post))
+        self.viewer.setPhoto(QPixmap(display_ir_path))
         if self.fit_in_view:
             self.viewer.fitInView()
 
@@ -2952,7 +3386,7 @@ class DroneIrWindow(QMainWindow):
                 # reset the dual viewer
                 self.dual_viewer.refresh()
             dual_rgb_path = self._get_selected_rgb_crop_path()
-            self.dual_viewer.load_images_from_path(dual_rgb_path, dest_path_post)
+            self.dual_viewer.load_images_from_path(dual_rgb_path, display_ir_path)
 
         self.dest_path_post = dest_path_post
 
@@ -2995,7 +3429,7 @@ class DroneIrWindow(QMainWindow):
 
             self.toggle_thermal_actions(enable=False)
 
-        elif v == 2:  # picture-in-picture
+        elif (not self.is_ortho_mode) and v == 2:  # picture-in-picture
             self.create_th_img_preview(refresh_dual=refresh_dual)
             dest_path_post = os.path.join(self.preview_folder, 'preview_picpic.PNG')
             img = self.work_image
@@ -3011,13 +3445,13 @@ class DroneIrWindow(QMainWindow):
             self.toggle_thermal_actions(enable=False)
 
 
-        elif v > 2:  # custom compositions
-            self.viewer.setPhoto(QPixmap(self.custom_images[v - 3]))
+        elif (not self.is_ortho_mode and v > 2) or (self.is_ortho_mode and v > 1):  # custom compositions
+            custom_idx = v - (2 if self.is_ortho_mode else 3)
+            self.viewer.setPhoto(QPixmap(self.custom_images[custom_idx]))
             # scale view
             self.viewer.fitInView()
 
             self.viewer.clean_scene()
-            custom_idx = v - 3
             if self.checkBox_legend.isChecked():
                 params_list = getattr(self.work_image, "custom_image_legend_params", [])
                 if 0 <= custom_idx < len(params_list):
@@ -3139,6 +3573,8 @@ class DroneIrWindow(QMainWindow):
     def add_all_icons(self):
         # self.add_icon(res.find('img/label.png'), self.pushButton_addCat)
         add_icon(res.find('img/folder.png'), self.actionLoad_folder)
+        if hasattr(self, "actionLoad_orthomosaic"):
+            add_icon(res.find('img/folder.png'), self.actionLoad_orthomosaic)
         add_icon(res.find('img/rectangle.png'), self.actionRectangle_meas)
         add_icon(res.find('img/hand.png'), self.actionHand_selector)
         # self.add_icon(res.find('img/forest.png'), self.actionRun)

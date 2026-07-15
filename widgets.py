@@ -9,6 +9,7 @@ from matplotlib.colors import to_hex
 from matplotlib import cm
 
 import os
+import cv2
 import numpy as np
 import resources as res
 from tools import thermal_tools as tt
@@ -383,17 +384,36 @@ class DualViewer(QWidget):
         self.zoom_scale = 1.0
         self.pan_origin = QPointF()
 
+    @staticmethod
+    def _load_display_pixmap(image_path, max_dim=2048):
+        cv_img = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
+        if cv_img is None:
+            return QPixmap(str(image_path))
+
+        if cv_img.ndim == 2:
+            cv_img = cv2.cvtColor(cv_img, cv2.COLOR_GRAY2BGR)
+        elif cv_img.ndim == 3 and cv_img.shape[2] == 4:
+            cv_img = cv2.cvtColor(cv_img, cv2.COLOR_BGRA2BGR)
+
+        h, w = cv_img.shape[:2]
+        m = max(h, w)
+        if m > max_dim:
+            scale = float(max_dim) / float(m)
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            cv_img = cv2.resize(cv_img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+        rgb = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
+        qimg = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888).copy()
+        return QPixmap.fromImage(qimg)
+
     def load_images_from_path(self, image_path1, image_path2):
-        im1 = Image.open(image_path1)
-        w1, _ = im1.size
-
-        im2 = Image.open(image_path2)
-        w2, _ = im2.size
+        # Load lightweight display pixmaps to avoid huge-image crashes.
+        pixmap1 = self._load_display_pixmap(image_path1)
+        pixmap2 = self._load_display_pixmap(image_path2)
+        w1 = max(1, pixmap1.width())
+        w2 = max(1, pixmap2.width())
         self.ratio = w2 / w1
-
-        # Load the images from the file paths
-        pixmap1 = QPixmap(image_path1)
-        pixmap2 = QPixmap(image_path2)
 
         # Clear the scenes
         self.scene1.clear()
