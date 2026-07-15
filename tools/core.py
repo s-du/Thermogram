@@ -888,35 +888,30 @@ class OrthoProcessedIm(ProcessedIm):
         temp_clipped = np.clip(finite, tmin, tmax).flatten()
 
         from matplotlib import cm
+        import matplotlib.ticker as mticker
         if self.colormap in tt.LIST_CUSTOM_NAMES:
             all_cmaps = tt.get_all_custom_cmaps(self.n_colors)
             cmap = all_cmaps[self.colormap]
         else:
             cmap = cm.get_cmap(self.colormap, self.n_colors)
 
-        counts, bin_edges = np.histogram(temp_clipped, bins=bins, range=(tmin, tmax))
-        if counts.max() > 0:
-            counts = counts / counts.max()
+        # Match DJI histogram style (vertical bars, temperature axis at bottom).
+        counts, bin_edges, patches = ax.hist(temp_clipped, bins=bins, edgecolor='none')
         bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
-        bar_heights = bin_edges[1:] - bin_edges[:-1]
+        normed = (bin_centers - tmin) / max(1e-9, (tmax - tmin))
+        normed = np.clip(normed, 0, 1)
+        for patch, color_value in zip(patches, normed):
+            patch.set_facecolor(cmap(color_value))
 
-        for count, center, height in zip(counts, bin_centers, bar_heights):
-            norm_val = (center - tmin) / max(1e-9, (tmax - tmin))
-            color = cmap(np.clip(norm_val, 0, 1))
-            ax.barh(y=center, width=count, height=height, color=color, edgecolor='none')
-
-        ax.set_xlim(0, 1)
-        ax.set_ylim(tmin, tmax)
-        ticks = np.linspace(tmin, tmax, 5)
+        ax.set_facecolor("none")
+        fig.patch.set_alpha(0.0)
         if temp_unit == 'F':
-            labels = [f"{(t * 9.0 / 5.0 + 32.0):.2f}°F" for t in ticks]
-        else:
-            labels = [f"{t:.2f}°C" for t in ticks]
-        ax.set_yticks(ticks)
-        ax.set_yticklabels(labels, fontsize=7)
-        ax.grid(True, axis='y', linestyle='--', linewidth=0.3, alpha=0.4)
-
-        fig.tight_layout()
+            ax.xaxis.set_major_formatter(mticker.FuncFormatter(
+                lambda x, _: f"{x * 9.0 / 5.0 + 32.0:.0f}"))
+        ax.tick_params(axis='x', labelsize=7)
+        ax.yaxis.set_visible(False)
+        ax.grid(True, linestyle='--', linewidth=0.3, alpha=0.4)
+        fig.tight_layout(rect=[0.05, 0.05, 0.95, 0.95])
         canvas.draw()
 
 

@@ -186,7 +186,7 @@ class DroneIrWindow(QMainWindow):
         # Style selection state
         app_style = QApplication.instance().style() if QApplication.instance() is not None else None
         self.default_qt_style_name = app_style.objectName() if app_style is not None else ""
-        self.selected_style_mode = "qt_default"  # qt_default | fusion | custom_qss | qt_named
+        self.selected_style_mode = "qt_named"  # qt_default | fusion | custom_qss | qt_named
         self.selected_qt_style_name = self.default_qt_style_name
 
         # Initialize status
@@ -3078,7 +3078,7 @@ class DroneIrWindow(QMainWindow):
         self.viewer.toggleLegendVisibility()
 
     def show_viz_threed(self):
-        from tools import thermal_3d as t3d
+        from tools import thermal_3d_refactored as t3d
         t3d.run_viz_app(self.work_image.raw_data_undis, self.work_image.colormap,
                         self.work_image.user_lim_col_high, self.work_image.user_lim_col_low, self.work_image.n_colors,
                         self.work_image.tmin_shown, self.work_image.tmax_shown)
