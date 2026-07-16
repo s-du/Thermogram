@@ -326,6 +326,20 @@ def export_side_by_side(img_object, ir_path, dest_path, file_format='PNG', inclu
     if cv_ir is None or cv_rgb_crop is None:
         return
 
+    def _ensure_bgr3(arr):
+        if arr is None:
+            return None
+        if arr.ndim == 2:
+            return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+        if arr.ndim == 3 and arr.shape[2] == 4:
+            return cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+        if arr.ndim == 3 and arr.shape[2] == 1:
+            return cv2.cvtColor(arr[:, :, 0], cv2.COLOR_GRAY2BGR)
+        return arr
+
+    cv_ir = _ensure_bgr3(cv_ir)
+    cv_rgb_crop = _ensure_bgr3(cv_rgb_crop)
+
     h_ir, w_ir = cv_ir.shape[:2]
     if cv_rgb_crop.shape[:2] != (h_ir, w_ir):
         cv_rgb_crop = cv2.resize(cv_rgb_crop, (w_ir, h_ir), interpolation=cv2.INTER_AREA)

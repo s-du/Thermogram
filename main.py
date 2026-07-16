@@ -1885,6 +1885,9 @@ class DroneIrWindow(QMainWindow):
                 h, w = cv_img.shape
             else:
                 h, w = cv_img.shape[:2]
+            # Cropped ortho under ~1 MP can be displayed at native resolution.
+            if (h * w) <= 1_000_000:
+                return src_path
             if max(h, w) <= max_dim:
                 return src_path
 
@@ -1909,7 +1912,8 @@ class DroneIrWindow(QMainWindow):
             return False
 
         h, w = raw.shape[:2]
-        if max(h, w) > max_dim:
+        # For cropped orthos under ~1 MP, keep full-resolution preview.
+        if (h * w) > 1_000_000 and max(h, w) > max_dim:
             scale = float(max_dim) / float(max(h, w))
             new_w = max(1, int(round(w * scale)))
             new_h = max(1, int(round(h * scale)))
@@ -2037,6 +2041,35 @@ class DroneIrWindow(QMainWindow):
                 params,
             )
 
+        # Explicit ROI masking to remove background zones (e.g., white no-data borders).
+        roi_preview = self._temp_matrix_to_preview_gray(temp_matrix)
+        roi_dialog = dia.OrthoRoiDialog(cv_rgb, roi_preview, parent=self)
+        if not roi_dialog.exec():
+            return
+        roi_mask = roi_dialog.get_mask((rgb_h, rgb_w))
+        if roi_mask is None or roi_mask.shape[:2] != (rgb_h, rgb_w):
+            QMessageBox.warning(self, "Invalid ROI", "ROI mask generation failed.")
+            return
+
+        valid_mask = ((np.asarray(valid_mask, dtype=np.uint8) > 0) & (np.asarray(roi_mask, dtype=np.uint8) > 0)).astype(np.uint8)
+        temp_matrix = np.asarray(temp_matrix, dtype=np.float32)
+        temp_matrix[valid_mask == 0] = np.nan
+        if not np.isfinite(temp_matrix).any():
+            QMessageBox.warning(self, "Invalid ROI", "ROI removed all thermal pixels. Please import again and draw a larger ROI.")
+            return
+
+        # Crop both orthos to ROI bounding box to reduce memory/processing footprint.
+        ys, xs = np.where(valid_mask > 0)
+        if ys.size == 0 or xs.size == 0:
+            QMessageBox.warning(self, "Invalid ROI", "ROI removed all thermal pixels. Please import again and draw a larger ROI.")
+            return
+        y0, y1 = int(np.min(ys)), int(np.max(ys)) + 1
+        x0, x1 = int(np.min(xs)), int(np.max(xs)) + 1
+        cv_rgb = np.ascontiguousarray(cv_rgb[y0:y1, x0:x1])
+        temp_matrix = np.ascontiguousarray(temp_matrix[y0:y1, x0:x1], dtype=np.float32)
+        valid_mask = np.ascontiguousarray(valid_mask[y0:y1, x0:x1], dtype=np.uint8)
+        rgb_h, rgb_w = temp_matrix.shape[:2]
+
         # Build project folders for consistent outputs/caches.
         self.main_folder = folder
         self.app_folder = get_next_available_folder(self.main_folder)
@@ -2054,10 +2087,21 @@ class DroneIrWindow(QMainWindow):
         ):
             os.makedirs(p, exist_ok=True)
 
+        # Persist cropped orthos for lighter downstream I/O.
+        rgb_path_cropped = os.path.join(self.app_folder, "ortho_rgb_cropped.png")
+        thermal_path_cropped = os.path.join(self.app_folder, "ortho_thermal_cropped.tif")
+        cv2.imwrite(rgb_path_cropped, cv_rgb)
+        thermal_saved = cv2.imwrite(thermal_path_cropped, temp_matrix.astype(np.float32))
+        rgb_path = rgb_path_cropped
+        if thermal_saved:
+            thermal_path = thermal_path_cropped
+
         self.write_json({
             "Project type": "orthomosaic",
             "rgb_path": rgb_path,
             "thermal_path": thermal_path,
+            "rgb_path_original": opts["rgb_path"],
+            "thermal_path_original": opts["thermal_path"],
             "aligned_same_resolution": opts["aligned_same_resolution"],
             "georeferenced": opts["georeferenced"],
             "thermal_type": opts["thermal_type"],

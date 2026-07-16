@@ -1710,6 +1710,489 @@ class AlignmentDialog(QDialog):
         self.scene.addItem(QGraphicsPixmapItem(QPixmap.fromImage(qimage)))
 
 
+class _OrthoRoiView(QGraphicsView):
+    leftClicked = pyqtSignal(QPointF)
+    rightClicked = pyqtSignal()
+    rectChanged = pyqtSignal(QRectF)
+    rectFinished = pyqtSignal(QRectF)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+        )
+        self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self._mode_provider = lambda: "polygon"
+        self._rect_anchor = None
+        self._rect_active = False
+
+    def set_mode_provider(self, provider):
+        self._mode_provider = provider
+
+    def wheelEvent(self, event):
+        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+        self.scale(factor, factor)
+
+    def mousePressEvent(self, event):
+        mode = self._mode_provider()
+        if mode == "rectangle":
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._rect_anchor = self.mapToScene(event.pos())
+                self._rect_active = True
+                r = QRectF(self._rect_anchor, self._rect_anchor).normalized()
+                self.rectChanged.emit(r)
+        else:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.leftClicked.emit(self.mapToScene(event.pos()))
+            elif event.button() == Qt.MouseButton.RightButton:
+                self.rightClicked.emit()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._rect_active and self._rect_anchor is not None:
+            p = self.mapToScene(event.pos())
+            r = QRectF(self._rect_anchor, p).normalized()
+            self.rectChanged.emit(r)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._rect_active and event.button() == Qt.MouseButton.LeftButton and self._rect_anchor is not None:
+            p = self.mapToScene(event.pos())
+            r = QRectF(self._rect_anchor, p).normalized()
+            self.rectFinished.emit(r)
+            self._rect_anchor = None
+            self._rect_active = False
+        super().mouseReleaseEvent(event)
+
+
+class OrthoRoiDialog(QtWidgets.QDialog):
+    """Draw ROI on aligned orthomosaic with polygon or rectangle selection."""
+
+    def __init__(self, rgb_bgr, thermal_gray=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Define orthomosaic ROI")
+        self.resize(1200, 860)
+
+        self._rgb_full = self._ensure_rgb_uint8(rgb_bgr)
+        self._th_full = self._ensure_gray_uint8(thermal_gray) if thermal_gray is not None else None
+        self._full_h, self._full_w = self._rgb_full.shape[:2]
+        self._rotation_deg = 0.0
+        self._selection_mode = "polygon"
+        self._display_to_original_affine = None
+        self._rot_shape_hw = (self._full_h, self._full_w)
+
+        self._points_disp = []
+        self._closed = False
+        self._point_items = []
+        self._poly_item = None
+        self._rect_item = None
+        self._rect_disp = None
+
+        root = QVBoxLayout(self)
+        top_controls = QHBoxLayout()
+        top_controls.addWidget(QLabel("Selection:"))
+        self.combo_mode = QComboBox(self)
+        self.combo_mode.addItems(["Polygon", "Rectangle"])
+        top_controls.addWidget(self.combo_mode)
+        top_controls.addWidget(QLabel("Rotation angle (deg):"))
+        self.edit_rotation = QLineEdit("0.0", self)
+        dv_rot = QDoubleValidator(-360.0, 360.0, 6, self)
+        dv_rot.setNotation(QDoubleValidator.Notation.StandardNotation)
+        self.edit_rotation.setValidator(dv_rot)
+        self.edit_rotation.setFixedWidth(90)
+        self.btn_apply_rotation = QPushButton("Apply")
+        top_controls.addWidget(self.edit_rotation)
+        top_controls.addWidget(self.btn_apply_rotation)
+        top_controls.addStretch(1)
+        root.addLayout(top_controls)
+
+        self.info_label = QLabel("")
+        root.addWidget(self.info_label)
+
+        self.scene = QGraphicsScene(self)
+        self.view = _OrthoRoiView(self)
+        self.view.setScene(self.scene)
+        self.view.set_mode_provider(lambda: self._selection_mode)
+        root.addWidget(self.view, 1)
+        self.view.leftClicked.connect(self._on_left_click)
+        self.view.rightClicked.connect(self._on_right_click)
+        self.view.rectChanged.connect(self._on_rect_changed)
+        self.view.rectFinished.connect(self._on_rect_finished)
+        QtCore.QTimer.singleShot(0, self._fit_initial)
+        self.combo_mode.currentIndexChanged.connect(self._on_mode_changed)
+        self.btn_apply_rotation.clicked.connect(lambda: self._apply_rotation(reset_selection=True, show_error=True))
+        self.edit_rotation.returnPressed.connect(lambda: self._apply_rotation(reset_selection=True, show_error=True))
+
+        controls = QHBoxLayout()
+        root.addLayout(controls)
+        self.btn_clear_last = QPushButton("Clear last point")
+        self.btn_clear_all = QPushButton("Clear all")
+        controls.addStretch(1)
+        controls.addWidget(self.btn_clear_last)
+        controls.addWidget(self.btn_clear_all)
+        self.btn_clear_last.clicked.connect(self._clear_last_point)
+        self.btn_clear_all.clicked.connect(self._clear_all_points)
+
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+        root.addWidget(self.button_box)
+        self._refresh_display(reset_selection=True)
+
+    @staticmethod
+    def _ensure_rgb_uint8(img):
+        arr = np.asarray(img)
+        if arr.ndim == 2:
+            arr = cv2.cvtColor(arr.astype(np.uint8), cv2.COLOR_GRAY2BGR)
+        elif arr.ndim == 3 and arr.shape[2] == 4:
+            arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+        elif arr.ndim != 3 or arr.shape[2] != 3:
+            raise ValueError(f"Unsupported RGB shape: {arr.shape}")
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(arr)
+
+    @staticmethod
+    def _ensure_gray_uint8(img):
+        arr = np.asarray(img)
+        if arr.ndim == 3:
+            if arr.shape[2] == 4:
+                arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2GRAY)
+            elif arr.shape[2] == 3:
+                arr = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+            elif arr.shape[2] == 1:
+                arr = arr[:, :, 0]
+            else:
+                raise ValueError(f"Unsupported thermal shape: {arr.shape}")
+        elif arr.ndim != 2:
+            raise ValueError(f"Unsupported thermal shape: {arr.shape}")
+        if arr.dtype != np.uint8:
+            arrf = arr.astype(np.float32)
+            finite = np.isfinite(arrf)
+            if not np.any(finite):
+                return np.zeros(arr.shape[:2], dtype=np.uint8)
+            mn = float(np.min(arrf[finite]))
+            mx = float(np.max(arrf[finite]))
+            if mx <= mn:
+                return np.zeros(arr.shape[:2], dtype=np.uint8)
+            arr = np.asarray(np.clip((arrf - mn) / (mx - mn), 0.0, 1.0) * 255.0, dtype=np.uint8)
+        return np.ascontiguousarray(arr)
+
+    @staticmethod
+    def _downscale_for_ui(arr, max_dim=2048):
+        h, w = arr.shape[:2]
+        if (h * w) <= 1_000_000:
+            return arr
+        m = max(h, w)
+        if m <= max_dim:
+            return arr
+        scale = float(max_dim) / float(m)
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        return cv2.resize(arr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+    @staticmethod
+    def _build_display_image(rgb_bgr, th_gray):
+        if th_gray is None:
+            return rgb_bgr
+        th_resized = cv2.resize(th_gray, (rgb_bgr.shape[1], rgb_bgr.shape[0]), interpolation=cv2.INTER_LINEAR)
+        th_color = cv2.applyColorMap(th_resized, cv2.COLORMAP_INFERNO)
+        return cv2.addWeighted(rgb_bgr, 0.55, th_color, 0.45, 0.0)
+
+    def _fit_initial(self):
+        self.view.resetTransform()
+        self.view.fitInView(self.scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+
+    def _set_info_text(self):
+        if self._selection_mode == "rectangle":
+            self.info_label.setText("Rectangle mode: click and drag to draw ROI. Set angle then Apply to rotate view.")
+        else:
+            self.info_label.setText("Polygon mode: left click to add points, right click to close polygon. Set angle then Apply to rotate view.")
+
+    @staticmethod
+    def _compute_rotation_affine(src_h, src_w, angle_deg):
+        center = (float(src_w) / 2.0, float(src_h) / 2.0)
+        m = cv2.getRotationMatrix2D(center, float(angle_deg), 1.0)
+        cos = abs(m[0, 0])
+        sin = abs(m[0, 1])
+        new_w = max(1, int(round(src_h * sin + src_w * cos)))
+        new_h = max(1, int(round(src_h * cos + src_w * sin)))
+        m[0, 2] += (new_w / 2.0) - center[0]
+        m[1, 2] += (new_h / 2.0) - center[1]
+        return m, new_h, new_w
+
+    @staticmethod
+    def _affine_to_3x3(m2x3):
+        m3 = np.eye(3, dtype=np.float64)
+        m3[:2, :] = np.asarray(m2x3, dtype=np.float64)
+        return m3
+
+    @staticmethod
+    def _compute_display_to_original_affine(rot_affine, rot_shape_hw, disp_shape_hw):
+        rot_h, rot_w = rot_shape_hw
+        disp_h, disp_w = disp_shape_hw
+        sx = float(disp_w) / max(1.0, float(rot_w))
+        sy = float(disp_h) / max(1.0, float(rot_h))
+        s = np.array([[sx, 0.0, 0.0], [0.0, sy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        a_orig_to_rot = OrthoRoiDialog._affine_to_3x3(rot_affine)
+        a_orig_to_disp = s @ a_orig_to_rot
+        a_disp_to_orig = np.linalg.inv(a_orig_to_disp)
+        return a_disp_to_orig[:2, :]
+
+    def _refresh_display(self, reset_selection=True):
+        rot_affine, rot_h, rot_w = self._compute_rotation_affine(self._full_h, self._full_w, self._rotation_deg)
+        rgb_rot = cv2.warpAffine(
+            self._rgb_full,
+            rot_affine,
+            (rot_w, rot_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(255, 255, 255),
+        )
+        th_rot = None
+        if self._th_full is not None:
+            th_rot = cv2.warpAffine(
+                self._th_full,
+                rot_affine,
+                (rot_w, rot_h),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+        display = self._build_display_image(rgb_rot, th_rot)
+        self._display = self._downscale_for_ui(display, max_dim=2048)
+        self._disp_h, self._disp_w = self._display.shape[:2]
+        self._rot_shape_hw = (rot_h, rot_w)
+        self._display_to_original_affine = self._compute_display_to_original_affine(
+            rot_affine, (rot_h, rot_w), (self._disp_h, self._disp_w)
+        )
+
+        arr_show = cv2.cvtColor(self._display, cv2.COLOR_BGR2RGB)
+        qimg = QImage(
+            arr_show.data,
+            arr_show.shape[1],
+            arr_show.shape[0],
+            arr_show.strides[0],
+            QImage.Format.Format_RGB888,
+        ).copy()
+        self.scene.clear()
+        self.scene.addPixmap(QPixmap.fromImage(qimg))
+
+        if reset_selection:
+            self._points_disp.clear()
+            self._closed = False
+            self._point_items = []
+            self._poly_item = None
+            self._rect_disp = None
+            self._rect_item = None
+        self._redraw_polygon()
+        self._redraw_rectangle()
+        self._set_info_text()
+        QtCore.QTimer.singleShot(0, self._fit_initial)
+
+    @staticmethod
+    def _parse_rotation_text(text):
+        txt = str(text).strip().replace(",", ".")
+        if txt == "":
+            return 0.0
+        return float(txt)
+
+    def _apply_rotation(self, reset_selection=True, show_error=True):
+        text = self.edit_rotation.text().strip()
+        try:
+            self._rotation_deg = self._parse_rotation_text(text)
+        except ValueError:
+            if show_error:
+                QMessageBox.warning(self, "Invalid angle", "Please enter a valid rotation angle (float).")
+            self._rotation_deg = 0.0
+        self.edit_rotation.setText(f"{self._rotation_deg:.6f}".rstrip("0").rstrip(".") if self._rotation_deg != 0 else "0.0")
+        self._refresh_display(reset_selection=reset_selection)
+
+    def _on_mode_changed(self, _index):
+        self._selection_mode = "polygon" if self.combo_mode.currentIndex() == 0 else "rectangle"
+        self._points_disp.clear()
+        self._closed = False
+        self._rect_disp = None
+        self._redraw_polygon()
+        self._redraw_rectangle()
+        self._set_info_text()
+
+    def _clamp_scene_point(self, p):
+        x = float(np.clip(p.x(), 0.0, self._disp_w - 1))
+        y = float(np.clip(p.y(), 0.0, self._disp_h - 1))
+        return QPointF(x, y)
+
+    def _on_left_click(self, p):
+        if self._selection_mode != "polygon":
+            return
+        if self._closed:
+            return
+        pt = self._clamp_scene_point(p)
+        self._points_disp.append(pt)
+        self._redraw_polygon()
+
+    def _on_right_click(self):
+        if self._selection_mode != "polygon":
+            return
+        if len(self._points_disp) >= 3:
+            self._closed = True
+            self._redraw_polygon()
+            self.info_label.setText("ROI polygon closed. Press OK to apply mask, or clear to redraw.")
+        else:
+            self.info_label.setText("Need at least 3 points to close polygon.")
+
+    def _on_rect_changed(self, rect):
+        if self._selection_mode != "rectangle":
+            return
+        self._rect_disp = self._clip_rect(rect)
+        self._redraw_rectangle()
+
+    def _on_rect_finished(self, rect):
+        if self._selection_mode != "rectangle":
+            return
+        self._rect_disp = self._clip_rect(rect)
+        self._redraw_rectangle()
+
+    def _clip_rect(self, rect):
+        x1 = float(np.clip(rect.left(), 0.0, self._disp_w - 1))
+        y1 = float(np.clip(rect.top(), 0.0, self._disp_h - 1))
+        x2 = float(np.clip(rect.right(), 0.0, self._disp_w - 1))
+        y2 = float(np.clip(rect.bottom(), 0.0, self._disp_h - 1))
+        out = QRectF(QPointF(x1, y1), QPointF(x2, y2)).normalized()
+        return out
+
+    def _clear_last_point(self):
+        if self._selection_mode == "rectangle":
+            self._rect_disp = None
+            self._redraw_rectangle()
+            return
+        if self._points_disp:
+            self._points_disp.pop()
+            self._closed = False
+            self._redraw_polygon()
+
+    def _clear_all_points(self):
+        self._points_disp.clear()
+        self._closed = False
+        self._rect_disp = None
+        self._redraw_polygon()
+        self._redraw_rectangle()
+        self._set_info_text()
+
+    def _redraw_polygon(self):
+        for item in self._point_items:
+            if item.scene() is not None:
+                self.scene.removeItem(item)
+        self._point_items = []
+        if self._poly_item is not None and self._poly_item.scene() is not None:
+            self.scene.removeItem(self._poly_item)
+        self._poly_item = None
+
+        pen_point = QPen(QColor(255, 80, 80))
+        pen_point.setWidth(2)
+        brush_point = QBrush(QColor(255, 220, 220, 200))
+        for idx, pt in enumerate(self._points_disp, start=1):
+            r = 5.0
+            circ = self.scene.addEllipse(pt.x() - r, pt.y() - r, 2 * r, 2 * r, pen_point, brush_point)
+            txt = self.scene.addText(str(idx))
+            txt.setDefaultTextColor(QColor(255, 50, 50))
+            txt.setPos(pt.x() + r + 2, pt.y() - r - 2)
+            self._point_items.extend([circ, txt])
+
+        if len(self._points_disp) >= 2:
+            poly = QPolygonF(self._points_disp)
+            if self._closed:
+                poly.append(self._points_disp[0])
+            pen_poly = QPen(QColor(255, 255, 0))
+            pen_poly.setWidth(2)
+            self._poly_item = self.scene.addPolygon(poly, pen_poly, QBrush(Qt.BrushStyle.NoBrush))
+
+    def _redraw_rectangle(self):
+        if self._rect_item is not None and self._rect_item.scene() is not None:
+            self.scene.removeItem(self._rect_item)
+        self._rect_item = None
+        if self._rect_disp is None:
+            return
+        pen_rect = QPen(QColor(255, 255, 0))
+        pen_rect.setWidth(2)
+        brush = QBrush(QColor(255, 255, 0, 40))
+        self._rect_item = self.scene.addRect(self._rect_disp, pen_rect, brush)
+
+    def accept(self):
+        had_roi = bool(self._rect_disp is not None) or bool(len(self._points_disp) > 0)
+        try:
+            typed_angle = self._parse_rotation_text(self.edit_rotation.text())
+        except ValueError:
+            QMessageBox.warning(self, "Invalid angle", "Please enter a valid rotation angle (float).")
+            return
+        if abs(float(typed_angle) - float(self._rotation_deg)) > 1e-9:
+            self._apply_rotation(reset_selection=True, show_error=True)
+            if had_roi:
+                QMessageBox.information(
+                    self,
+                    "Angle applied",
+                    "Rotation angle has been applied. Please redraw the ROI on the rotated image, then validate.",
+                )
+                return
+
+        if self._selection_mode == "rectangle":
+            if self._rect_disp is None or self._rect_disp.width() < 2 or self._rect_disp.height() < 2:
+                QMessageBox.warning(self, "Invalid ROI", "Please draw a rectangle ROI.")
+                return
+        else:
+            if len(self._points_disp) < 3 or not self._closed:
+                QMessageBox.warning(
+                    self,
+                    "Invalid ROI",
+                    "Please draw a polygon ROI with at least 3 points and close it with right click.",
+                )
+                return
+        super().accept()
+
+    def get_mask(self, target_hw):
+        target_h, target_w = target_hw
+        mask_disp = np.zeros((self._disp_h, self._disp_w), dtype=np.uint8)
+
+        if self._selection_mode == "rectangle":
+            if self._rect_disp is None:
+                return np.zeros((target_h, target_w), dtype=np.uint8)
+            x1 = int(np.clip(round(float(self._rect_disp.left())), 0, self._disp_w - 1))
+            y1 = int(np.clip(round(float(self._rect_disp.top())), 0, self._disp_h - 1))
+            x2 = int(np.clip(round(float(self._rect_disp.right())), 0, self._disp_w - 1))
+            y2 = int(np.clip(round(float(self._rect_disp.bottom())), 0, self._disp_h - 1))
+            xa, xb = min(x1, x2), max(x1, x2)
+            ya, yb = min(y1, y2), max(y1, y2)
+            cv2.rectangle(mask_disp, (xa, ya), (xb, yb), color=1, thickness=-1)
+        else:
+            if len(self._points_disp) < 3:
+                return np.zeros((target_h, target_w), dtype=np.uint8)
+            pts = []
+            for p in self._points_disp:
+                x = int(np.clip(round(float(p.x())), 0, self._disp_w - 1))
+                y = int(np.clip(round(float(p.y())), 0, self._disp_h - 1))
+                pts.append([x, y])
+            cv2.fillPoly(mask_disp, [np.asarray(pts, dtype=np.int32)], 1)
+
+        if self._display_to_original_affine is None:
+            return np.zeros((target_h, target_w), dtype=np.uint8)
+        mask = cv2.warpAffine(
+            mask_disp,
+            np.asarray(self._display_to_original_affine, dtype=np.float64),
+            (int(self._full_w), int(self._full_h)),
+            flags=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        mask = np.asarray(mask > 0, dtype=np.uint8)
+        if mask.shape[:2] != (target_h, target_w):
+            mask = cv2.resize(mask, (target_w, target_h), interpolation=cv2.INTER_NEAREST)
+        return mask
+
+
 class OrthoImportDialog(QtWidgets.QDialog):
     """Dialog to configure orthomosaic import."""
 
