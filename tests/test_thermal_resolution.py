@@ -1,4 +1,5 @@
 import sys
+import shutil
 import types
 import unittest
 from pathlib import Path
@@ -118,6 +119,83 @@ class ThermalResolutionTests(unittest.TestCase):
         finally:
             source_path.unlink(missing_ok=True)
             crop_path.unlink(missing_ok=True)
+
+    def test_export_legends_follow_selected_style_and_stay_outside_image(self):
+        image = np.full((240, 320, 3), 80, dtype=np.uint8)
+        raw_data = np.linspace(10.0, 50.0, 240 * 320, dtype=np.float32).reshape(240, 320)
+        params = {
+            "tmin": 10.0,
+            "tmax": 50.0,
+            "colormap": "inferno",
+            "n_colors": 256,
+            "col_low": "c",
+            "col_high": "r",
+        }
+
+        compact = tt.append_export_legend(
+            image, params, legend_type="compact", raw_data=raw_data
+        )
+        colorbar = tt.append_export_legend(
+            image, params, legend_type="colorbar", raw_data=raw_data
+        )
+        histogram = tt.append_export_legend(
+            image, params, legend_type="histo", raw_data=raw_data
+        )
+
+        self.assertEqual(compact.shape[1], image.shape[1])
+        self.assertGreater(compact.shape[0], image.shape[0])
+        self.assertLessEqual(compact.shape[0] - image.shape[0], 100)
+        self.assertEqual(colorbar.shape[0], image.shape[0])
+        self.assertGreater(colorbar.shape[1], image.shape[1])
+        self.assertEqual(histogram.shape[0], image.shape[0])
+        self.assertGreater(histogram.shape[1], image.shape[1])
+        self.assertNotEqual(colorbar.shape[1], histogram.shape[1])
+
+    def test_batch_worker_embeds_requested_legend_style(self):
+        output_dir = RUNTIME_DIR / "batch_legend_export"
+        shutil.rmtree(output_dir, ignore_errors=True)
+        raw_data = np.linspace(5.0, 45.0, 240 * 320, dtype=np.float32).reshape(240, 320)
+        image = types.SimpleNamespace(
+            tmin_shown=5.0,
+            tmax_shown=45.0,
+            colormap="inferno",
+            n_colors=256,
+            user_lim_col_high="r",
+            user_lim_col_low="c",
+            post_process="none",
+            thermal_param={},
+            raw_data=raw_data,
+        )
+
+        def fake_process_raw_data(_image, destination, **_kwargs):
+            tt.cv_write_all_path(
+                np.full((240, 320, 3), 90, dtype=np.uint8),
+                destination,
+                extension="PNG",
+            )
+
+        try:
+            runner = tt.RunnerDJI(
+                0,
+                100,
+                str(output_dir),
+                [image],
+                image,
+                False,
+                [],
+                file_format="PNG",
+                include_legend=True,
+                legend_type="histo",
+            )
+            with mock.patch.object(tt, "process_raw_data", side_effect=fake_process_raw_data):
+                runner.run()
+
+            exported = tt.cv_read_all_path(output_dir / "IR_Images" / "thermal_0000.PNG")
+            self.assertEqual(exported.shape[0], 240)
+            self.assertGreater(exported.shape[1], 320)
+            self.assertTrue((output_dir / "plot_onlycbar_tight.png").exists())
+        finally:
+            shutil.rmtree(output_dir, ignore_errors=True)
 
     def test_m5t_exif_aliases_load_same_model(self):
         for exif_name in ("M5T", "M5TS"):

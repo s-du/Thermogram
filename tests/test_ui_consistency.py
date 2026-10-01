@@ -12,6 +12,7 @@ from PyQt6.QtCore import QPoint, QRectF, Qt
 from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
+    QComboBox,
     QGraphicsItem,
     QGraphicsRectItem,
     QGraphicsScene,
@@ -26,7 +27,13 @@ for function_name in ("info", "error", "debug", "warning"):
 sys.modules.setdefault("utils.logger", logger_stub)
 
 from dialogs import DialogBatchExport, MeasLineDialog, PointToPointAlignmentDialog
-from widgets import DualViewer
+from utils.config import config
+from widgets import (
+    DualViewer,
+    PhotoViewer,
+    build_compact_temperature_legend_pixmap,
+    populate_colormap_combobox,
+)
 
 
 class UiConsistencyTests(unittest.TestCase):
@@ -206,6 +213,109 @@ class UiConsistencyTests(unittest.TestCase):
 
         self.assertGreaterEqual(legend_bounds.y0, axes_bounds.y1 - 1.0)
         dialog.close()
+
+    def test_palette_combobox_items_have_gradient_previews(self):
+        combo = QComboBox()
+        populate_colormap_combobox(
+            combo,
+            ["WhiteHot", "Pyplot_Inferno"],
+            ["Greys_r", "inferno"],
+            selected_index=1,
+        )
+
+        self.assertEqual(combo.count(), 2)
+        self.assertFalse(combo.itemIcon(0).isNull())
+        self.assertFalse(combo.itemIcon(1).isNull())
+        self.assertEqual(combo.currentData(), "inferno")
+
+        preview = combo.itemIcon(1).pixmap(combo.iconSize()).toImage()
+        left = preview.pixelColor(4, preview.height() // 2)
+        right = preview.pixelColor(preview.width() - 5, preview.height() // 2)
+        self.assertNotEqual(left, right)
+
+    def test_compact_temperature_legend_is_new_default(self):
+        image = SimpleNamespace(
+            tmin_shown=12.5,
+            tmax_shown=48.5,
+            n_colors=256,
+            colormap="inferno",
+            user_lim_col_low="c",
+            user_lim_col_high="r",
+        )
+        pixmap = build_compact_temperature_legend_pixmap(image, temp_unit="C")
+
+        self.assertGreater(pixmap.width(), pixmap.height() * 3)
+        self.assertEqual(config.LEGEND[0], "Compact horizontal")
+        self.assertIn("Matplotlib style", config.LEGEND)
+        self.assertIn("Histogram", config.LEGEND)
+
+        viewer = PhotoViewer(None)
+        viewer.resize(900, 500)
+        viewer.show()
+        self.app.processEvents()
+        viewer.setupLegendLabel(image)
+        self.assertFalse(viewer.legendLabel.pixmap().isNull())
+        expected_x = (viewer.width() - viewer.legendLabel.width()) // 2
+        self.assertEqual(viewer.legendLabel.x(), expected_x)
+        self.assertGreater(
+            viewer.legendLabel.geometry().top(),
+            viewer.viewport().geometry().bottom(),
+        )
+
+        viewer.resize(1100, 500)
+        self.app.processEvents()
+        expected_x = (viewer.width() - viewer.legendLabel.width()) // 2
+        self.assertEqual(viewer.legendLabel.x(), expected_x)
+        self.assertGreater(
+            viewer.legendLabel.geometry().top(),
+            viewer.viewport().geometry().bottom(),
+        )
+        viewer.close()
+
+    def test_dual_viewer_places_horizontal_legend_below_images(self):
+        image = SimpleNamespace(
+            tmin_shown=10.0,
+            tmax_shown=40.0,
+            n_colors=256,
+            colormap="inferno",
+            user_lim_col_low="c",
+            user_lim_col_high="c",
+        )
+        legend = build_compact_temperature_legend_pixmap(image)
+        viewer = DualViewer()
+        viewer.resize(1000, 600)
+        viewer.set_legend_pixmap(legend, visible=True)
+        viewer.show()
+        self.app.processEvents()
+
+        self.assertTrue(viewer.legendLabel.isVisible())
+        self.assertGreater(
+            viewer.legendLabel.geometry().top(),
+            viewer.view1.geometry().bottom(),
+        )
+        self.assertGreater(
+            viewer.legendLabel.geometry().top(),
+            viewer.view2.geometry().bottom(),
+        )
+        viewer.close()
+
+    def test_dual_viewer_places_vertical_legend_left_of_first_image(self):
+        legend = QPixmap(120, 420)
+        legend.fill(Qt.GlobalColor.white)
+        viewer = DualViewer()
+        viewer.resize(1000, 600)
+        viewer.set_legend_pixmap(legend, visible=True)
+        viewer.show()
+        self.app.processEvents()
+
+        self.assertIs(viewer.legendLabel, viewer.verticalLegendLabel)
+        self.assertTrue(viewer.verticalLegendLabel.isVisible())
+        self.assertFalse(viewer.horizontalLegendLabel.isVisible())
+        self.assertLess(
+            viewer.verticalLegendLabel.geometry().right(),
+            viewer.view1.geometry().left(),
+        )
+        viewer.close()
 
 
 if __name__ == "__main__":

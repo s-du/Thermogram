@@ -60,7 +60,7 @@ class AppConfig(BaseModel):
     LINE_MEAS_NAME: str = 'Line measurements'
 
     VIEWS: List[str] = ['Thermal undistorted', 'RGB crop', 'Picture-in-Picture']
-    LEGEND: List[str] = ['Matplotlib style','Histogram']
+    LEGEND: List[str] = ['Compact horizontal', 'Matplotlib style', 'Histogram']
 
     # File paths
     BASE_DIR: Path = Path(__file__).parent.parent

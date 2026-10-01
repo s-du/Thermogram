@@ -246,9 +246,12 @@ class DroneIrWindow(QMainWindow):
             self.comboBox_legend_type.addItems(LEGEND)
 
             # Set up colormap combobox
-            self.comboBox_palette.clear()
-            self.comboBox_palette.addItems(tt.COLORMAP_NAMES)
-            self.comboBox_palette.setCurrentIndex(0)
+            wid.populate_colormap_combobox(
+                self.comboBox_palette,
+                tt.COLORMAP_NAMES,
+                self._colormap_list,
+                selected_index=0,
+            )
 
             # Set up edge style combobox
             self.comboBox_edge_overlay_selection.clear()
@@ -1148,14 +1151,15 @@ class DroneIrWindow(QMainWindow):
             # Create and register the new colormap
             tt.register_custom_cmap(palette_name, colors)
 
-            # Update the combobox with the new palette
-            current_index = self.comboBox_palette.currentIndex()
-            self.comboBox_palette.clear()
-            self.comboBox_palette.addItems(tt.COLORMAP_NAMES)
-
             # Find the index of the new palette and select it
             new_index = tt.COLORMAP_NAMES.index(palette_name)
-            self.comboBox_palette.setCurrentIndex(new_index)
+            wid.populate_colormap_combobox(
+                self.comboBox_palette,
+                tt.COLORMAP_NAMES,
+                self._colormap_list,
+                selected_index=new_index,
+            )
+            self.update_img_preview()
 
             # Show success message
             self.statusbar.showMessage(f"Custom palette '{palette_name}' created successfully", 3000)
@@ -2629,7 +2633,9 @@ class DroneIrWindow(QMainWindow):
                                         file_format=format,
                                          list_of_ir_export=list_ir_export, list_of_rgb_export=list_rgb_export,
                                          include_legend=include_legend, remove_exif=remove_exif,
-                                         undistort_rgb=undistort_rgb)
+                                         undistort_rgb=undistort_rgb,
+                                         legend_type=self._current_legend_type(),
+                                         temp_unit=self.temp_unit)
                 worker_1.signals.progressed.connect(lambda value: self.update_progress(value))
                 worker_1.signals.messaged.connect(lambda string: self.update_progress(text=string))
 
@@ -2658,24 +2664,42 @@ class DroneIrWindow(QMainWindow):
             legend_label = getattr(self.viewer, 'legendLabel', None)
             legend_pixmap = None
             legend_width = 0
+            legend_height = 0
+            legend_below = False
 
-            if include_legend and legend_label and legend_label.isVisible() and legend_label.pixmap() is not None:
+            if include_legend and legend_label and legend_label.pixmap() is not None:
                 original_pixmap = legend_label.pixmap()
-
-                # Scale legend to 2/3 of image height
-                target_height = int(content_height * (2 / 3))
-                scaled_pixmap = original_pixmap.scaledToHeight(
-                    target_height,
-                    Qt.TransformationMode.SmoothTransformation
-                )
+                legend_below = original_pixmap.width() >= original_pixmap.height() * 2
+                if legend_below:
+                    # The compact legend is horizontal: keep it below the
+                    # image and scale relative to image width.
+                    target_width = max(
+                        1,
+                        min(content_width, int(content_width * 0.55)),
+                    )
+                    scaled_pixmap = original_pixmap.scaledToWidth(
+                        target_width,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                else:
+                    # Preserve the legacy side placement for vertical styles.
+                    target_height = int(content_height * (2 / 3))
+                    scaled_pixmap = original_pixmap.scaledToHeight(
+                        target_height,
+                        Qt.TransformationMode.SmoothTransformation
+                    )
                 legend_pixmap = scaled_pixmap
                 legend_width = scaled_pixmap.width()
                 legend_height = scaled_pixmap.height()
 
             # Calculate total canvas size
             margin = 20 if legend_pixmap else 0
-            total_width = content_width + legend_width + margin
-            total_height = content_height
+            if legend_below:
+                total_width = max(content_width, legend_width)
+                total_height = content_height + margin + legend_height
+            else:
+                total_width = content_width + legend_width + margin
+                total_height = content_height
 
             image = QImage(QSize(total_width, total_height), QImage.Format.Format_ARGB32_Premultiplied)
             image.fill(Qt.GlobalColor.transparent)
@@ -2693,7 +2717,11 @@ class DroneIrWindow(QMainWindow):
                     painter.drawPixmap(0, 0, photo_pixmap)
 
             if legend_pixmap:
-                painter.drawPixmap(content_width + margin, 0, legend_pixmap)
+                if legend_below:
+                    legend_x = (total_width - legend_width) // 2
+                    painter.drawPixmap(legend_x, content_height + margin, legend_pixmap)
+                else:
+                    painter.drawPixmap(content_width + margin, 0, legend_pixmap)
 
             painter.end()
 
@@ -2792,7 +2820,9 @@ class DroneIrWindow(QMainWindow):
                                         file_format=format,
                                         list_of_ir_export=list_ir_export, list_of_rgb_export=list_rgb_export,
                                         include_legend=include_legend, remove_exif=remove_exif,
-                                        undistort_rgb=undistort_rgb)
+                                        undistort_rgb=undistort_rgb,
+                                        legend_type=self._current_legend_type(),
+                                        temp_unit=self.temp_unit)
                 worker_1.signals.progressed.connect(lambda value: self.update_progress(value))
                 worker_1.signals.messaged.connect(lambda string: self.update_progress(text=string))
 
@@ -3171,6 +3201,19 @@ class DroneIrWindow(QMainWindow):
     # VISUALIZE __________________________________________________________________
     def toggle_legend(self):
         self.viewer.toggleLegendVisibility()
+        if hasattr(self, 'dual_viewer'):
+            self.dual_viewer.set_legend_visible(self.viewer.legendLabel.isVisible())
+
+    def _current_legend_type(self):
+        legend_modes = {
+            'Compact horizontal': 'compact',
+            'Matplotlib style': 'colorbar',
+            'Histogram': 'histo',
+        }
+        return legend_modes.get(
+            self.comboBox_legend_type.currentText(),
+            'compact',
+        )
 
     def show_viz_threed(self):
         from tools import thermal_3d_refactored as t3d
@@ -3469,11 +3512,8 @@ class DroneIrWindow(QMainWindow):
         self.viewer.set_thermal_data(img.raw_data_undis)
 
         # add legend
-        idx = self.comboBox_legend_type.currentIndex()
-        if idx == 0:
-            self.viewer.setupLegendLabel(self.work_image, legend_type='colorbar')
-        elif idx == 1:
-            self.viewer.setupLegendLabel(self.work_image, legend_type='histo')
+        legend_type = self._current_legend_type()
+        self.viewer.setupLegendLabel(self.work_image, legend_type=legend_type)
 
         # set left and right views (in dual viewer)
         if self.has_rgb:
@@ -3482,6 +3522,12 @@ class DroneIrWindow(QMainWindow):
                 self.dual_viewer.refresh()
             dual_rgb_path = self._get_selected_rgb_crop_path()
             self.dual_viewer.load_images_from_path(dual_rgb_path, display_ir_path)
+            self.dual_viewer.set_legend_pixmap(
+                self.viewer.legendLabel.pixmap(),
+                visible=self.checkBox_legend.isChecked(),
+            )
+        elif hasattr(self, 'dual_viewer'):
+            self.dual_viewer.clear_legend()
 
         self.dest_path_post = dest_path_post
 
@@ -3552,7 +3598,7 @@ class DroneIrWindow(QMainWindow):
                 if 0 <= custom_idx < len(params_list):
                     self.viewer.setupFusionLegendLabel(params_list[custom_idx])
                 else:
-                    self.viewer.setupLegendLabel(self.work_image, legend_type='colorbar')
+                    self.viewer.setupLegendLabel(self.work_image, legend_type='compact')
             else:
                 self.viewer.clearLegend()
 

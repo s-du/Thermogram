@@ -6,7 +6,7 @@ from PIL import Image
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.colors import to_hex
-from matplotlib import cm
+from matplotlib import cm, colormaps as mpl_colormaps
 
 import os
 import cv2
@@ -22,6 +22,201 @@ from utils.ui import (
 )
 
 SCRIPT_DIRECTORY = os.path.dirname(os.path.abspath(__file__))
+_LEGEND_FONT_FAMILY = None
+
+
+def _legend_font(bold=False):
+    """Return a renderable, screen-scaled font for raster legend exports."""
+    global _LEGEND_FONT_FAMILY
+    if _LEGEND_FONT_FAMILY is None:
+        available = set(QFontDatabase.families())
+        app = QApplication.instance()
+        candidates = [
+            app.font().family() if app is not None else "",
+            "Segoe UI",
+            "Arial",
+            "DejaVu Sans",
+        ]
+        _LEGEND_FONT_FAMILY = next((name for name in candidates if name in available), "")
+        if not _LEGEND_FONT_FAMILY:
+            try:
+                import matplotlib
+
+                font_path = os.path.join(
+                    matplotlib.get_data_path(),
+                    "fonts",
+                    "ttf",
+                    "DejaVuSans.ttf",
+                )
+                font_id = QFontDatabase.addApplicationFont(font_path)
+                families = QFontDatabase.applicationFontFamilies(font_id)
+                if families:
+                    _LEGEND_FONT_FAMILY = families[0]
+            except (OSError, RuntimeError):
+                pass
+
+    font = annotation_font(bold=bold)
+    if _LEGEND_FONT_FAMILY:
+        font.setFamily(_LEGEND_FONT_FAMILY)
+    return font
+
+
+def thermal_colormap(colormap_name, n_colors=256):
+    """Resolve built-in and Thermogram custom colormaps consistently."""
+    if colormap_name in tt.LIST_CUSTOM_NAMES:
+        return tt.get_all_custom_cmaps(n_colors)[colormap_name]
+    colormap = mpl_colormaps.get_cmap(colormap_name)
+    return colormap.resampled(n_colors) if hasattr(colormap, "resampled") else colormap
+
+
+def colormap_preview_pixmap(colormap_name, width=170, height=18) -> QPixmap:
+    """Render a compact horizontal palette preview for combo-box items."""
+    colormap = thermal_colormap(colormap_name, 256)
+    pixmap = QPixmap(width, height)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    rect = QRectF(0.5, 0.5, width - 1.0, height - 1.0)
+    gradient = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.top())
+    for index in range(33):
+        position = index / 32.0
+        rgba = colormap(position)
+        gradient.setColorAt(position, QColor.fromRgbF(*rgba))
+    painter.setBrush(gradient)
+    painter.setPen(QPen(QColor(75, 80, 88, 180), 1))
+    painter.drawRoundedRect(rect, 2.5, 2.5)
+    painter.end()
+    return pixmap
+
+
+def populate_colormap_combobox(combo_box, display_names, colormap_names, selected_index=0):
+    """Populate a palette selector with a visual gradient for every item."""
+    selected_index = max(0, min(int(selected_index), max(0, len(display_names) - 1)))
+    blocker = QSignalBlocker(combo_box)
+    combo_box.clear()
+    combo_box.setIconSize(QSize(170, 18))
+    combo_box.setMinimumContentsLength(22)
+    combo_box.setMaxVisibleItems(18)
+    if combo_box.view() is not None:
+        combo_box.view().setMinimumWidth(310)
+
+    for display_name, colormap_name in zip(display_names, colormap_names):
+        icon = QIcon(colormap_preview_pixmap(colormap_name))
+        combo_box.addItem(icon, display_name, colormap_name)
+        combo_box.setItemData(
+            combo_box.count() - 1,
+            f"{display_name} ({colormap_name})",
+            Qt.ItemDataRole.ToolTipRole,
+        )
+    combo_box.setCurrentIndex(selected_index)
+    del blocker
+
+
+def _palette_display_name(colormap_name):
+    try:
+        return tt.COLORMAP_NAMES[tt.COLORMAPS.index(colormap_name)]
+    except (ValueError, IndexError):
+        return str(colormap_name)
+
+
+def build_compact_temperature_legend_pixmap(img_object, temp_unit='C', width=370) -> QPixmap:
+    """Create the default compact horizontal temperature legend."""
+    tmin = float(img_object.tmin_shown)
+    tmax = float(img_object.tmax_shown)
+    n_colors = max(2, int(img_object.n_colors))
+    colormap_name = img_object.colormap
+    colormap = thermal_colormap(colormap_name, n_colors)
+
+    title_font = _legend_font(bold=True)
+    value_font = _legend_font(bold=False)
+    value_font.setPointSize(max(8, value_font.pointSize() - 1))
+    title_metrics = QFontMetrics(title_font)
+    value_metrics = QFontMetrics(value_font)
+
+    outer_pad = 10
+    title_baseline = outer_pad + title_metrics.ascent()
+    bar_top = title_baseline + title_metrics.descent() + 7
+    bar_height = 18
+    value_baseline = bar_top + bar_height + 6 + value_metrics.ascent()
+    height = value_baseline + value_metrics.descent() + outer_pad
+
+    pixmap = QPixmap(width, height)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHints(
+        QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing
+    )
+
+    card_rect = QRectF(0.5, 0.5, width - 1.0, height - 1.0)
+    card_path = QPainterPath()
+    card_path.addRoundedRect(card_rect, 7.0, 7.0)
+    painter.fillPath(card_path, QColor(255, 255, 255, 232))
+    painter.setPen(QPen(QColor(45, 50, 58, 130), 1))
+    painter.drawPath(card_path)
+
+    painter.setFont(title_font)
+    painter.setPen(QColor("#20242a"))
+    painter.drawText(outer_pad, title_baseline, f"Temperature [{'°F' if temp_unit == 'F' else '°C'}]")
+
+    palette_name = _palette_display_name(colormap_name)
+    palette_width = title_metrics.horizontalAdvance(palette_name)
+    painter.setPen(QColor("#5f6670"))
+    painter.drawText(width - outer_pad - palette_width, title_baseline, palette_name)
+
+    cap_width = 8
+    bar_rect = QRectF(
+        outer_pad + cap_width,
+        bar_top,
+        width - 2 * (outer_pad + cap_width),
+        bar_height,
+    )
+    gradient = QLinearGradient(bar_rect.left(), bar_rect.top(), bar_rect.right(), bar_rect.top())
+    for index in range(65):
+        position = index / 64.0
+        gradient.setColorAt(position, QColor.fromRgbF(*colormap(position)))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(gradient)
+    painter.drawRect(bar_rect)
+
+    low_color = QColor.fromRgbF(*colormap(0.0))
+    high_color = QColor.fromRgbF(*colormap(1.0))
+    matplotlib_color_names = {"k": "black", "w": "white", "r": "red"}
+    low_limit_color = getattr(img_object, "user_lim_col_low", "c")
+    high_limit_color = getattr(img_object, "user_lim_col_high", "c")
+    if low_limit_color != "c":
+        low_color = QColor(matplotlib_color_names.get(low_limit_color, str(low_limit_color)))
+    if high_limit_color != "c":
+        high_color = QColor(matplotlib_color_names.get(high_limit_color, str(high_limit_color)))
+    painter.fillRect(
+        QRectF(outer_pad, bar_top, cap_width, bar_height),
+        low_color,
+    )
+    painter.fillRect(
+        QRectF(width - outer_pad - cap_width, bar_top, cap_width, bar_height),
+        high_color,
+    )
+    painter.setPen(QPen(QColor("#5f6670"), 1))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawRect(QRectF(outer_pad, bar_top, width - 2 * outer_pad, bar_height))
+
+    def display_temp(value):
+        return value * 9.0 / 5.0 + 32.0 if temp_unit == 'F' else value
+
+    span = abs(tmax - tmin)
+    decimals = 2 if span < 10.0 else 1
+    suffix = '°F' if temp_unit == 'F' else '°C'
+    values = [display_temp(tmin), display_temp((tmin + tmax) * 0.5), display_temp(tmax)]
+    labels = [f"{value:.{decimals}f}{suffix}" for value in values]
+    painter.setFont(value_font)
+    painter.setPen(QColor("#20242a"))
+    painter.drawText(outer_pad, value_baseline, labels[0])
+    middle_width = value_metrics.horizontalAdvance(labels[1])
+    painter.drawText((width - middle_width) // 2, value_baseline, labels[1])
+    maximum_width = value_metrics.horizontalAdvance(labels[2])
+    painter.drawText(width - outer_pad - maximum_width, value_baseline, labels[2])
+    painter.end()
+    return pixmap
 
 
 def build_fusion_legend_pixmap(legend_params: dict, temp_unit: str = 'C', target_height: int = 0) -> QPixmap:
@@ -329,8 +524,43 @@ class DualViewer(QWidget):
     def __init__(self):
         super().__init__()
 
-        # Create the main widget and layout
-        self.layout = QHBoxLayout()
+        # Horizontal legends sit below both images. Vertical legends sit to
+        # the left of the left image. Neither orientation covers image pixels.
+        self.layout = QVBoxLayout()
+        self.layout.setContentsMargins(0, 0, 0, 0)
+        self.layout.setSpacing(6)
+        self.content_layout = QHBoxLayout()
+        self.content_layout.setContentsMargins(0, 0, 0, 0)
+        self.content_layout.setSpacing(6)
+        self.layout.addLayout(self.content_layout, 1)
+
+        self.verticalLegendLabel = QLabel(self)
+        self.verticalLegendLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.verticalLegendLabel.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.verticalLegendLabel.hide()
+        self.content_layout.addWidget(
+            self.verticalLegendLabel,
+            0,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+        )
+
+        self.views_layout = QHBoxLayout()
+        self.views_layout.setContentsMargins(0, 0, 0, 0)
+        self.views_layout.setSpacing(6)
+        self.content_layout.addLayout(self.views_layout, 1)
+
+        self.horizontalLegendLabel = QLabel(self)
+        self.horizontalLegendLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.horizontalLegendLabel.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.horizontalLegendLabel.hide()
+        self.layout.addWidget(
+            self.horizontalLegendLabel,
+            0,
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom,
+        )
+        self.legendLabel = self.horizontalLegendLabel
+        self._legend_source_pixmap = QPixmap()
+        self._legend_is_horizontal = True
 
         # Create the QGraphicsView widgets
         self.view1 = ImageGraphicsView(auto_fit=False, pan_buttons=())
@@ -367,8 +597,8 @@ class DualViewer(QWidget):
         self.view2.mouseReleaseEvent = lambda event: self.pan_views(event, self.view2)
 
         # Add the views to the layout
-        self.layout.addWidget(self.view1, 1)
-        self.layout.addWidget(self.view2, 1)
+        self.views_layout.addWidget(self.view1, 1)
+        self.views_layout.addWidget(self.view2, 1)
 
         # Set the central widget
         self.setLayout(self.layout)
@@ -441,7 +671,7 @@ class DualViewer(QWidget):
             self._sync_guard = False
 
     def _sync_center_from(self, source_view):
-        if self._sync_guard or source_view.scene() is None:
+        if getattr(self, "_sync_guard", True) or source_view.scene() is None:
             return
         viewport_center = source_view.viewport().rect().center()
         normalized = self._normalized_scene_point(
@@ -463,6 +693,56 @@ class DualViewer(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._update_legend_pixmap()
+        if abs(self.zoom_scale - 1.0) < 1e-9:
+            QTimer.singleShot(0, self._fit_views)
+
+    def _update_legend_pixmap(self):
+        if self._legend_source_pixmap.isNull():
+            return
+        if self._legend_is_horizontal:
+            max_width = max(1, min(520, self.width() - 24))
+            max_height = 90
+            label = self.horizontalLegendLabel
+        else:
+            max_width = 180
+            max_height = max(1, min(440, self.height() - 24))
+            label = self.verticalLegendLabel
+        pixmap = self._legend_source_pixmap
+        if pixmap.width() > max_width or pixmap.height() > max_height:
+            pixmap = pixmap.scaled(
+                max_width,
+                max_height,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        label.setPixmap(pixmap)
+        label.setFixedSize(pixmap.size())
+        self.legendLabel = label
+
+    def set_legend_pixmap(self, pixmap, visible=True):
+        if pixmap is None or pixmap.isNull():
+            self.clear_legend()
+            return
+        self._legend_source_pixmap = QPixmap(pixmap)
+        self._legend_is_horizontal = pixmap.width() >= pixmap.height() * 2
+        self.horizontalLegendLabel.hide()
+        self.verticalLegendLabel.hide()
+        self._update_legend_pixmap()
+        self.legendLabel.setVisible(bool(visible))
+        if abs(self.zoom_scale - 1.0) < 1e-9:
+            QTimer.singleShot(0, self._fit_views)
+
+    def set_legend_visible(self, visible):
+        self.legendLabel.setVisible(bool(visible) and not self._legend_source_pixmap.isNull())
+        if abs(self.zoom_scale - 1.0) < 1e-9:
+            QTimer.singleShot(0, self._fit_views)
+
+    def clear_legend(self):
+        self._legend_source_pixmap = QPixmap()
+        for label in (self.horizontalLegendLabel, self.verticalLegendLabel):
+            label.clear()
+            label.hide()
         if abs(self.zoom_scale - 1.0) < 1e-9:
             QTimer.singleShot(0, self._fit_views)
 
@@ -824,11 +1104,13 @@ class PhotoViewer(QGraphicsView):
         return '°F' if self.temp_unit == 'F' else '°C'
 
     # LEGEND-RELATED
-    def setupLegendLabel(self, img_object, legend_type="colorbar"):
+    def setupLegendLabel(self, img_object, legend_type="compact"):
         # Clear existing legend and tick labels
         self.clearLegend()
 
-        if legend_type == "bar":
+        if legend_type == "compact":
+            self._setupCompactLegend(img_object)
+        elif legend_type == "bar":
             self._setupBarLegend(img_object)
         elif legend_type == "colorbar":
             self._setupMatplotlibLegend(img_object)
@@ -836,6 +1118,41 @@ class PhotoViewer(QGraphicsView):
             self._setupHistoLegend(img_object)
         else:
             print(f"Unknown legend_type: {legend_type}")
+
+    def _setupCompactLegend(self, img_object):
+        pixmap = build_compact_temperature_legend_pixmap(
+            img_object,
+            temp_unit=self.temp_unit,
+        )
+        self.legendLabel = QLabel(self)
+        self.legendLabel.setPixmap(pixmap)
+        self.legendLabel.setFixedSize(pixmap.size())
+        self.legendLabel.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.legendLabel.setProperty("legendPlacement", "bottom-center")
+        self._setCompactLegendMargin(True)
+        self._positionLegendLabel()
+        self.legendLabel.show()
+
+    def _setCompactLegendMargin(self, visible):
+        legend = getattr(self, "legendLabel", None)
+        if legend is None or legend.property("legendPlacement") != "bottom-center":
+            return
+        bottom_margin = legend.height() + 14 if visible else 0
+        self.setViewportMargins(0, 0, 0, bottom_margin)
+
+    def _positionLegendLabel(self):
+        legend = getattr(self, "legendLabel", None)
+        if legend is None or legend.property("legendPlacement") != "bottom-center":
+            return
+        x = max(0, (self.width() - legend.width()) // 2)
+        viewport_bottom = self.viewport().geometry().bottom() + 1
+        reserved_height = max(legend.height() + 14, self.height() - viewport_bottom)
+        y = viewport_bottom + max(4, (reserved_height - legend.height()) // 2)
+        legend.move(x, y)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._positionLegendLabel()
 
     def setupFusionLegendLabel(self, legend_params: dict):
         """Legend with full original span and fusion infill logic (main-style look)."""
@@ -1036,12 +1353,16 @@ class PhotoViewer(QGraphicsView):
         # Toggle the visibility of the legend and tick labels
         isVisible = not self.legendLabel.isVisible()
         self.legendLabel.setVisible(isVisible)
+        self._setCompactLegendMargin(isVisible)
+        self._positionLegendLabel()
         # self.legendContainer.setVisible(isVisible)
         for label in self.tickLabels:
             label.setVisible(isVisible)
 
     def clearLegend(self):
         if self.legendLabel:
+            if self.legendLabel.property("legendPlacement") == "bottom-center":
+                self.setViewportMargins(0, 0, 0, 0)
             self.legendLabel.hide()
             self.legendLabel.deleteLater()
             self.legendLabel = None

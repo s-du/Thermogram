@@ -8,7 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from types import SimpleNamespace
 from PIL import Image, ImageOps, ImageFilter
-from matplotlib import cm, pyplot as plt
+from matplotlib import cm, colormaps as mpl_colormaps, pyplot as plt
 import matplotlib.colors as mcol
 from scipy.signal import argrelextrema
 from scipy.optimize import least_squares
@@ -353,16 +353,40 @@ class RunnerSignals(QtCore.QObject):
     finished = QtCore.pyqtSignal()
 
 
-def build_compact_legend_image(custom_params, target_height):
-    """Build a compact vertical legend image as a NumPy array (BGR)."""
+def _legend_colormap(custom_params):
+    colormap = custom_params["colormap"]
+    n_colors = max(2, int(custom_params["n_colors"]))
+    if colormap in LIST_CUSTOM_NAMES:
+        return get_all_custom_cmaps(n_colors)[colormap]
+    resolved = mpl_colormaps.get_cmap(colormap)
+    return resolved.resampled(n_colors) if hasattr(resolved, "resampled") else resolved
+
+
+def _legend_display_temp(value, temp_unit):
+    value = float(value)
+    return value * 9.0 / 5.0 + 32.0 if temp_unit == 'F' else value
+
+
+def _legend_limit_bgr(value, fallback_rgb):
+    color_map = {
+        'k': (0, 0, 0),
+        'w': (255, 255, 255),
+        'r': (0, 0, 255),
+    }
+    if value == 'c':
+        return tuple(int(round(channel * 255)) for channel in fallback_rgb[::-1])
+    return color_map.get(value, tuple(int(round(channel * 255)) for channel in fallback_rgb[::-1]))
+
+
+def build_compact_legend_image(custom_params, target_height, temp_unit='C'):
+    """Build the legacy Matplotlib-style vertical legend as a BGR image."""
     tmin = float(custom_params["tmin"])
     tmax = float(custom_params["tmax"])
     map_min = float(custom_params.get("map_min", tmin))
     map_max = float(custom_params.get("map_max", tmax))
     color_high = custom_params["col_high"]
     color_low = custom_params["col_low"]
-    colormap = custom_params["colormap"]
-    n_colors = int(custom_params["n_colors"])
+    custom_cmap = _legend_colormap(custom_params)
 
     height = max(int(target_height), 120)
     bar_w = 36
@@ -372,13 +396,6 @@ def build_compact_legend_image(custom_params, target_height):
     width = bar_w + text_w + (pad * 3) + tick_len
 
     legend = np.full((height, width, 3), 255, dtype=np.uint8)
-
-    # Build the colormap consistently with thermal rendering
-    if colormap in LIST_CUSTOM_NAMES:
-        all_cmaps = get_all_custom_cmaps(n_colors)
-        custom_cmap = all_cmaps[colormap]
-    else:
-        custom_cmap = cm.get_cmap(colormap, n_colors)
 
     if color_high != 'c':
         custom_cmap.set_over(color_high)
@@ -405,7 +422,7 @@ def build_compact_legend_image(custom_params, target_height):
     for i, val in enumerate(np.linspace(tmax, tmin, tick_count)):
         y = int(round(i * (height - 1) / (tick_count - 1)))
         cv2.line(legend, (x0 + bar_w + 2, y), (x0 + bar_w + 2 + tick_len, y), (0, 0, 0), 1)
-        label = f"{val:.1f}"
+        label = f"{_legend_display_temp(val, temp_unit):.1f}"
         y_text = min(height - 4, max(12, y + 4))
         cv2.putText(
             legend,
@@ -421,11 +438,172 @@ def build_compact_legend_image(custom_params, target_height):
     return legend
 
 
+def build_horizontal_legend_image(custom_params, temp_unit='C', width=740):
+    """Build the compact horizontal legend used by the default viewer style."""
+    tmin = float(custom_params["tmin"])
+    tmax = float(custom_params["tmax"])
+    custom_cmap = _legend_colormap(custom_params)
+    width = max(320, int(width))
+    # Keep the export card deliberately shallow so it complements the image
+    # instead of looking like a second panel. A single-stroke title also
+    # avoids the artificial bold/outlined effect of Hershey text at export
+    # resolutions.
+    height = 88
+    pad = 16
+    title_y = 20
+    bar_y = 29
+    bar_h = 21
+    cap_w = 9
+    legend = np.full((height, width, 3), 255, dtype=np.uint8)
+
+    cv2.rectangle(legend, (0, 0), (width - 1, height - 1), (100, 100, 100), 1)
+    suffix = 'F' if temp_unit == 'F' else 'C'
+    title = f"Temperature [{suffix}]"
+    cv2.putText(legend, title, (pad, title_y), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (32, 36, 42), 1, cv2.LINE_AA)
+    palette_name = str(custom_params["colormap"])
+    palette_size = cv2.getTextSize(palette_name, cv2.FONT_HERSHEY_SIMPLEX, 0.43, 1)[0]
+    cv2.putText(
+        legend,
+        palette_name,
+        (width - pad - palette_size[0], title_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.43,
+        (95, 102, 112),
+        1,
+        cv2.LINE_AA,
+    )
+
+    bar_x = pad + cap_w
+    bar_w = width - 2 * (pad + cap_w)
+    rgba = custom_cmap(np.linspace(0.0, 1.0, bar_w))
+    gradient_bgr = (rgba[:, :3] * 255).astype(np.uint8)[:, ::-1]
+    legend[bar_y:bar_y + bar_h, bar_x:bar_x + bar_w] = np.repeat(
+        gradient_bgr[np.newaxis, :, :], bar_h, axis=0
+    )
+    low_bgr = _legend_limit_bgr(custom_params.get("col_low", "c"), custom_cmap(0.0)[:3])
+    high_bgr = _legend_limit_bgr(custom_params.get("col_high", "c"), custom_cmap(1.0)[:3])
+    legend[bar_y:bar_y + bar_h, pad:bar_x] = low_bgr
+    legend[bar_y:bar_y + bar_h, bar_x + bar_w:width - pad] = high_bgr
+    cv2.rectangle(legend, (pad, bar_y), (width - pad, bar_y + bar_h), (95, 102, 112), 1)
+
+    span = abs(tmax - tmin)
+    decimals = 2 if span < 10.0 else 1
+    values = [tmin, (tmin + tmax) * 0.5, tmax]
+    labels = [f"{_legend_display_temp(value, temp_unit):.{decimals}f} {suffix}" for value in values]
+    baseline = 73
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.44
+    cv2.putText(legend, labels[0], (pad, baseline), font, scale, (32, 36, 42), 1, cv2.LINE_AA)
+    middle_size = cv2.getTextSize(labels[1], font, scale, 1)[0]
+    cv2.putText(legend, labels[1], ((width - middle_size[0]) // 2, baseline), font, scale, (32, 36, 42), 1, cv2.LINE_AA)
+    max_size = cv2.getTextSize(labels[2], font, scale, 1)[0]
+    cv2.putText(legend, labels[2], (width - pad - max_size[0], baseline), font, scale, (32, 36, 42), 1, cv2.LINE_AA)
+    return legend
+
+
+def build_histogram_legend_image(custom_params, raw_data, target_height, temp_unit='C'):
+    """Build a vertical palette-colored histogram matching the viewer option."""
+    tmin = float(custom_params["tmin"])
+    tmax = float(custom_params["tmax"])
+    if tmax <= tmin:
+        tmax = tmin + 1e-6
+    custom_cmap = _legend_colormap(custom_params)
+    height = max(180, int(target_height))
+    width = 210
+    pad = 12
+    plot_w = 105
+    values = np.asarray(raw_data if raw_data is not None else [], dtype=np.float32)
+    values = values[np.isfinite(values)]
+    if values.size:
+        values = np.clip(values, tmin, tmax)
+        counts, edges = np.histogram(values, bins=50, range=(tmin, tmax))
+    else:
+        counts = np.ones(50, dtype=np.float32)
+        edges = np.linspace(tmin, tmax, 51)
+    counts = counts.astype(np.float32)
+    if float(np.max(counts)) > 0:
+        counts /= float(np.max(counts))
+
+    legend = np.full((height, width, 3), 255, dtype=np.uint8)
+    usable_h = height - 2 * pad
+    for index, count in enumerate(counts):
+        y_bottom = height - pad - int(round(index * usable_h / len(counts)))
+        y_top = height - pad - int(round((index + 1) * usable_h / len(counts)))
+        center = (edges[index] + edges[index + 1]) * 0.5
+        ratio = 0.0 if tmax == tmin else np.clip((center - tmin) / (tmax - tmin), 0, 1)
+        rgb = custom_cmap(ratio)[:3]
+        bgr = tuple(int(round(channel * 255)) for channel in rgb[::-1])
+        cv2.rectangle(legend, (pad, y_top), (pad + int(round(plot_w * count)), y_bottom), bgr, -1)
+
+    suffix = 'F' if temp_unit == 'F' else 'C'
+    for index, value in enumerate(np.linspace(tmax, tmin, 5)):
+        y = pad + int(round(index * usable_h / 4))
+        cv2.line(legend, (pad + plot_w + 2, y), (pad + plot_w + 9, y), (70, 70, 70), 1)
+        label = f"{_legend_display_temp(value, temp_unit):.1f} {suffix}"
+        cv2.putText(legend, label, (pad + plot_w + 14, min(height - 4, max(13, y + 4))),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (32, 36, 42), 1, cv2.LINE_AA)
+    cv2.rectangle(legend, (0, 0), (width - 1, height - 1), (100, 100, 100), 1)
+    return legend
+
+
+def build_export_legend_image(custom_params, legend_type='compact', raw_data=None,
+                              temp_unit='C', target_height=360, target_width=740):
+    if legend_type == 'histo':
+        return build_histogram_legend_image(custom_params, raw_data, target_height, temp_unit=temp_unit)
+    if legend_type == 'colorbar':
+        return build_compact_legend_image(custom_params, target_height, temp_unit=temp_unit)
+    return build_horizontal_legend_image(custom_params, temp_unit=temp_unit, width=target_width)
+
+
+def append_export_legend(cv_image, custom_params, legend_type='compact', raw_data=None, temp_unit='C'):
+    """Append the selected legend outside an exported image without overlap."""
+    if cv_image is None or cv_image.size == 0:
+        return cv_image
+    if cv_image.ndim == 2:
+        cv_image = cv2.cvtColor(cv_image, cv2.COLOR_GRAY2BGR)
+    elif cv_image.shape[2] == 4:
+        cv_image = cv2.cvtColor(cv_image, cv2.COLOR_BGRA2BGR)
+
+    image_h, image_w = cv_image.shape[:2]
+    if legend_type == 'compact':
+        target_width = min(760, max(320, int(image_w * 0.55)))
+        legend = build_export_legend_image(
+            custom_params,
+            legend_type,
+            raw_data,
+            temp_unit,
+            target_width=target_width,
+        )
+        gap = max(8, image_h // 100)
+        canvas = np.full((image_h + gap + legend.shape[0], max(image_w, legend.shape[1]), 3), 255, dtype=np.uint8)
+        image_x = (canvas.shape[1] - image_w) // 2
+        legend_x = (canvas.shape[1] - legend.shape[1]) // 2
+        canvas[:image_h, image_x:image_x + image_w] = cv_image
+        canvas[image_h + gap:, legend_x:legend_x + legend.shape[1]] = legend
+        return canvas
+
+    target_height = max(180, int(image_h * 0.72))
+    legend = build_export_legend_image(
+        custom_params,
+        legend_type,
+        raw_data,
+        temp_unit,
+        target_height=target_height,
+    )
+    gap = max(8, image_w // 100)
+    canvas = np.full((max(image_h, legend.shape[0]), image_w + gap + legend.shape[1], 3), 255, dtype=np.uint8)
+    image_y = (canvas.shape[0] - image_h) // 2
+    legend_y = (canvas.shape[0] - legend.shape[0]) // 2
+    canvas[image_y:image_y + image_h, :image_w] = cv_image
+    canvas[legend_y:legend_y + legend.shape[0], image_w + gap:] = legend
+    return canvas
+
+
 def export_side_by_side(img_object, ir_path, dest_path, file_format='PNG', include_legend=False,
-                        custom_params=None, cv_rgb_crop=None):
+                        custom_params=None, cv_rgb_crop=None, legend_type='compact', temp_unit='C'):
     """Export RGB crop (left) and IR image (right) in a single composed image.
 
-    If include_legend is True, append a compact legend to the far right.
+    If include_legend is True, append the currently selected legend style.
     """
     cv_ir = cv_read_all_path(ir_path)
     if cv_rgb_crop is None:
@@ -455,9 +633,13 @@ def export_side_by_side(img_object, ir_path, dest_path, file_format='PNG', inclu
     composed = np.hstack([cv_rgb_crop, cv_ir])
 
     if include_legend and custom_params is not None:
-        legend_img = build_compact_legend_image(custom_params, target_height=composed.shape[0])
-        spacer = np.full((composed.shape[0], 20, 3), 255, dtype=np.uint8)
-        composed = np.hstack([composed, spacer, legend_img])
+        composed = append_export_legend(
+            composed,
+            custom_params,
+            legend_type=legend_type,
+            raw_data=getattr(img_object, 'raw_data', None),
+            temp_unit=temp_unit,
+        )
 
     cv_write_all_path(composed, dest_path, extension=file_format)
 
@@ -465,7 +647,8 @@ def export_side_by_side(img_object, ir_path, dest_path, file_format='PNG', inclu
 class RunnerDJI(QtCore.QRunnable):
     def __init__(self, start, stop, out_folder, img_objects, ref_im, edges, edges_params, individual_settings=False,
                  undis=False, zoom=1, naming_type='rename', file_format='PNG', list_of_ir_export=['IR'],
-                 list_of_rgb_export=[], include_legend=False, remove_exif=False, undistort_rgb=False):
+                 list_of_rgb_export=[], include_legend=False, remove_exif=False, undistort_rgb=False,
+                 legend_type='compact', temp_unit='C'):
         super().__init__()
 
         self.img_objects = img_objects
@@ -487,6 +670,8 @@ class RunnerDJI(QtCore.QRunnable):
         self.include_legend = include_legend
         self.remove_exif = remove_exif
         self.undistort_rgb = bool(undistort_rgb)
+        self.legend_type = legend_type
+        self.temp_unit = temp_unit
 
         self.individual_settings = individual_settings
 
@@ -661,7 +846,22 @@ class RunnerDJI(QtCore.QRunnable):
                     include_legend=self.include_legend,
                     custom_params=custom_params,
                     cv_rgb_crop=export_rgb_crop,
+                    legend_type=self.legend_type,
+                    temp_unit=self.temp_unit,
                 )
+
+            # Attach the selected legend to the processed IR export only after
+            # other derivative exports have consumed the original image size.
+            if self.include_legend:
+                cv_ir_export = cv_read_all_path(dest_path)
+                cv_ir_export = append_export_legend(
+                    cv_ir_export,
+                    custom_params,
+                    legend_type=self.legend_type,
+                    raw_data=getattr(img, 'raw_data', None),
+                    temp_unit=self.temp_unit,
+                )
+                cv_write_all_path(cv_ir_export, dest_path, extension=self.file_format)
 
         # Use ThreadPoolExecutor to process images in parallel
         with ThreadPoolExecutor() as executor:
@@ -671,8 +871,14 @@ class RunnerDJI(QtCore.QRunnable):
 
         # Generate legend in the last step
         legend_dest_path = os.path.join(self.dest_folder, 'plot_onlycbar_tight.png')
-        if self.custom_params is not None:
-            generate_legend(legend_dest_path, self.custom_params)
+        if self.include_legend and self.custom_params is not None:
+            legend_img = build_export_legend_image(
+                self.custom_params,
+                legend_type=self.legend_type,
+                raw_data=getattr(self.ref_im, 'raw_data', None),
+                temp_unit=self.temp_unit,
+            )
+            cv_write_all_path(legend_img, legend_dest_path, extension='PNG')
 
         self.signals.finished.emit()
 
