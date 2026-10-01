@@ -45,6 +45,7 @@ from tools.report_tools import create_word_report
 from utils.config import config, thermal_config
 from utils.logger import info, error, debug, warning
 from utils.exceptions import ThermogramError, FileOperationError
+from utils.ui import apply_application_font
 
 
 _TIMING_ENABLED = str(os.environ.get("THERMOGRAM_TIMING", "")).strip().lower() in {"1", "true", "yes", "on"}
@@ -542,6 +543,7 @@ class DroneIrWindow(QMainWindow):
             # Set bool variables
             self.has_rgb = True  # does the dataset have RGB image
             self.rgb_shown = False
+            self.correct_rgb_distortion = False
             self.save_colormap_info = True  # TODO make use of it... if True, the colormap and temperature options will be stored for each picture
 
             # Set path variables
@@ -2199,6 +2201,15 @@ class DroneIrWindow(QMainWindow):
             self.list_rgb_paths, self.list_ir_paths, self.list_z_paths = tt.list_th_rgb_images_from_res(self.main_folder)
             t_scan.stop(extra=f"ir={len(self.list_ir_paths)} rgb={len(self.list_rgb_paths)}")
 
+            if not self.list_ir_paths:
+                QMessageBox.warning(
+                    self,
+                    "No thermal images",
+                    "No supported DJI thermal images were found in the selected folder."
+                )
+                self.update_progress(nb=0, text="Status: No thermal images found")
+                return
+
             # Create some sub folders for storing images
             self.original_th_img_folder = os.path.join(self.app_folder, ORIGIN_TH_FOLDER)
             self.rgb_crop_img_folder = os.path.join(self.app_folder, RGB_CROPPED_FOLDER)
@@ -2220,6 +2231,28 @@ class DroneIrWindow(QMainWindow):
             self.drone_model = tt.DroneModel(drone_name)
             t_model.stop(extra=str(drone_name))
 
+            self.correct_rgb_distortion = False
+            if self.list_rgb_paths:
+                correction_box = QMessageBox(self)
+                correction_box.setWindowTitle("RGB lens correction")
+                correction_box.setIcon(QMessageBox.Icon.Information)
+                correction_box.setText("Correct RGB lens deformation during processing?")
+                correction_box.setInformativeText(
+                    "The camera calibration for this drone will be applied to RGB "
+                    "previews, alignment and composites. Original DJI images remain "
+                    "untouched and the corrected images keep their original dimensions."
+                )
+                is_m5t = drone_name in ('M5T', 'M5TS')
+                checkbox_text = "Correct RGB lens deformations"
+                if is_m5t:
+                    checkbox_text += " (recommended)"
+                correction_checkbox = QCheckBox(checkbox_text)
+                correction_checkbox.setChecked(is_m5t)
+                correction_box.setCheckBox(correction_checkbox)
+                correction_box.setStandardButtons(QMessageBox.StandardButton.Ok)
+                correction_box.exec()
+                self.correct_rgb_distortion = correction_checkbox.isChecked()
+
             # Create 'undistorder' based on drone model
             t_undis = _PerfTimer("init undistorter")
             self.ir_undistorder = tt.CameraUndistorter(self.drone_model.ir_xml_path)
@@ -2231,7 +2264,8 @@ class DroneIrWindow(QMainWindow):
                 "Number of image pairs": str(len(self.list_ir_paths)),
                 "rgb_paths": self.list_rgb_paths,
                 "ir_paths": self.list_ir_paths,
-                "zoom_paths": self.list_z_paths
+                "zoom_paths": self.list_z_paths,
+                "correct_rgb_distortion": self.correct_rgb_distortion,
             }
             self.write_json(dictionary)  # store original images paths in a JSON
 
@@ -2253,7 +2287,8 @@ class DroneIrWindow(QMainWindow):
 
                     worker_1 = tt.RunnerMiniature(self.list_rgb_paths, self.drone_model, 60, self.rgb_crop_img_folder,
                                                   20,
-                                                  100)
+                                                  100,
+                                                  correct_rgb_distortion=self.correct_rgb_distortion)
                     worker_1.signals.progressed.connect(lambda value: self.update_progress(value))
                     worker_1.signals.messaged.connect(lambda string: self.update_progress(text=string))
 
@@ -2444,7 +2479,8 @@ class DroneIrWindow(QMainWindow):
                     image = tt.ProcessedIm(self.list_ir_paths[i],
                                            os.path.join(self.rgb_folder, self.rgb_imgs[i]),
                                            self.list_rgb_paths[i], self.ir_undistorder, self.drone_model,
-                                           delayed_compute=True)
+                                           delayed_compute=True,
+                                           correct_rgb_distortion=self.correct_rgb_distortion)
                 else:
                     image = tt.ProcessedIm(self.list_ir_paths[i], '', '', self.ir_undistorder,
                                            self.drone_model, delayed_compute=True)
@@ -2529,7 +2565,12 @@ class DroneIrWindow(QMainWindow):
                     os.mkdir(self.last_out_folder)
 
                 dialog = dia.DialogSingleImageExport(self.last_out_folder, parameters_style, parameters_temp,
-                                                     parameters_radio, parent=self)
+                                                     parameters_radio, parent=self,
+                                                     rgb_undistort_default=getattr(
+                                                         self.work_image,
+                                                         "correct_rgb_distortion",
+                                                         False,
+                                                     ))
                 if not dialog.exec():
                     return None
 
@@ -2551,6 +2592,7 @@ class DroneIrWindow(QMainWindow):
                     list_rgb_export.append('SIDE_BY_SIDE')
                 include_legend = dialog.checkBox_legend.isChecked()
                 remove_exif = dialog.checkBox.isChecked() if hasattr(dialog, "checkBox") else False
+                undistort_rgb = bool(list_rgb_export) and dialog.checkBox_undis_rgb.isChecked()
 
                 if not list_ir_export and not list_rgb_export:
                     QMessageBox.warning(self, "No export selected", "Please select at least one export type.")
@@ -2585,8 +2627,9 @@ class DroneIrWindow(QMainWindow):
                                         self.edge_params, individual_settings=individual_settings,
                                         undis=undis, zoom=zoom, naming_type=naming_type,
                                         file_format=format,
-                                        list_of_ir_export=list_ir_export, list_of_rgb_export=list_rgb_export,
-                                        include_legend=include_legend, remove_exif=remove_exif)
+                                         list_of_ir_export=list_ir_export, list_of_rgb_export=list_rgb_export,
+                                         include_legend=include_legend, remove_exif=remove_exif,
+                                         undistort_rgb=undistort_rgb)
                 worker_1.signals.progressed.connect(lambda value: self.update_progress(value))
                 worker_1.signals.messaged.connect(lambda string: self.update_progress(text=string))
 
@@ -2691,7 +2734,12 @@ class DroneIrWindow(QMainWindow):
                 os.mkdir(self.last_out_folder)
 
             dialog = dia.DialogBatchExport(self.ir_imgs, self.last_out_folder, parameters_style, parameters_temp,
-                                           parameters_radio)
+                                           parameters_radio, parent=self,
+                                           rgb_undistort_default=getattr(
+                                               self.work_image,
+                                               "correct_rgb_distortion",
+                                               False,
+                                           ))
 
             if dialog.exec():
                 # Get selected images indices
@@ -2717,6 +2765,7 @@ class DroneIrWindow(QMainWindow):
                     list_rgb_export.append('SIDE_BY_SIDE')
                 include_legend = dialog.checkBox_legend.isChecked()
                 remove_exif = dialog.checkBox.isChecked() if hasattr(dialog, "checkBox") else False
+                undistort_rgb = bool(list_rgb_export) and dialog.checkBox_undis_rgb.isChecked()
 
                 # Determining file format
                 format_idx = dialog.comboBox_img_format.currentIndex()
@@ -2742,7 +2791,8 @@ class DroneIrWindow(QMainWindow):
                                         undis=undis, zoom=zoom, naming_type=naming_type,
                                         file_format=format,
                                         list_of_ir_export=list_ir_export, list_of_rgb_export=list_rgb_export,
-                                        include_legend=include_legend, remove_exif=remove_exif)
+                                        include_legend=include_legend, remove_exif=remove_exif,
+                                        undistort_rgb=undistort_rgb)
                 worker_1.signals.progressed.connect(lambda value: self.update_progress(value))
                 worker_1.signals.messaged.connect(lambda string: self.update_progress(text=string))
 
@@ -2981,13 +3031,14 @@ class DroneIrWindow(QMainWindow):
                 "x_offset": getattr(self.work_image, "x_offset", None),
                 "y_offset": getattr(self.work_image, "y_offset", None),
                 "dim_undis_ir": getattr(self.work_image, "dim_undis_ir", None),
+                "correct_rgb_distortion": getattr(self.work_image, "correct_rgb_distortion", False),
             }
             key_src = json.dumps(settings, sort_keys=True, default=str).encode("utf-8")
             key = hashlib.md5(key_src).hexdigest()[:12]
             dest_path = os.path.join(self.preview_folder, f'rgb_crop_full_{self.active_image}_{key}.JPG')
 
             if not os.path.exists(dest_path):
-                cv_rgb = tt.cv_read_all_path(src_rgb_path)
+                cv_rgb = tt.read_rgb_for_processing(self.work_image)
                 if cv_rgb is None or cv_rgb.size == 0:
                     return self.work_image.rgb_path
 
@@ -3741,6 +3792,7 @@ class DroneIrWindow(QMainWindow):
 
         if mode == "fusion":
             app.setStyle("Fusion")
+            apply_application_font(app)
             self.selected_style_mode = "fusion"
             self.selected_qt_style_name = "Fusion"
             return
@@ -3748,12 +3800,14 @@ class DroneIrWindow(QMainWindow):
         if mode == "custom_qss":
             stylesheet_file = "dark_theme.qss" if self._is_dark_system_theme() else "light_theme.qss"
             app.setStyleSheet(load_stylesheet(stylesheet_file))
+            apply_application_font(app)
             self.selected_style_mode = "custom_qss"
             return
 
         if mode == "qt_named":
             if qt_style_name:
                 app.setStyle(qt_style_name)
+            apply_application_font(app)
             self.selected_style_mode = "qt_named"
             self.selected_qt_style_name = qt_style_name
             return
@@ -3761,6 +3815,7 @@ class DroneIrWindow(QMainWindow):
         # Default platform Qt style.
         if self.default_qt_style_name:
             app.setStyle(self.default_qt_style_name)
+        apply_application_font(app)
         self.selected_style_mode = "qt_default"
         self.selected_qt_style_name = self.default_qt_style_name
 
@@ -3864,6 +3919,7 @@ def main(argv=None):
 
     # Create the application if necessary
     app = QApplication(argv)
+    apply_application_font(app)
 
     # Test if dark theme is used
     palette = app.palette()

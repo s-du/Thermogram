@@ -13,6 +13,13 @@ import cv2
 import numpy as np
 import resources as res
 from tools import thermal_tools as tt
+from utils.ui import (
+    ImageGraphicsView,
+    annotation_font,
+    configure_annotation_item,
+    configure_graphics_view,
+    make_cosmetic_pen,
+)
 
 SCRIPT_DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 
@@ -326,22 +333,17 @@ class DualViewer(QWidget):
         self.layout = QHBoxLayout()
 
         # Create the QGraphicsView widgets
-        self.view1 = QGraphicsView()
-        self.view2 = QGraphicsView()
+        self.view1 = ImageGraphicsView(auto_fit=False, pan_buttons=())
+        self.view2 = ImageGraphicsView(auto_fit=False, pan_buttons=())
         self.view1.setBackgroundBrush(QBrush(Qt.GlobalColor.transparent))
         self.view1.setFrameShape(QFrame.Shape.NoFrame)
         self.view2.setBackgroundBrush(QBrush(Qt.GlobalColor.transparent))
         self.view2.setFrameShape(QFrame.Shape.NoFrame)
         # Set widget attributes for transparency
         self.view1.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.view1.setStyleSheet("background: transparent")
+        self.view1.viewport().setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.view2.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.view2.setStyleSheet("background: transparent")
-
-        self.view1.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.view1.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.view2.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.view2.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.view2.viewport().setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
         # Create the QGraphicsScenes for each view
         self.scene1 = QGraphicsScene()
@@ -351,18 +353,22 @@ class DualViewer(QWidget):
         self.view1.setScene(self.scene1)
         self.view2.setScene(self.scene2)
 
-        # Connect the view1's zoom event to the zoom_views function
-        self.view1.wheelEvent = lambda event: self.zoom_views(event)
-        self.view2.wheelEvent = lambda event: self.zoom_views(event)
+        # Route navigation through this container so both views always keep
+        # the same normalized image coordinate under the same viewport point.
+        self.view1.wheelEvent = lambda event: self.zoom_views(event, self.view1)
+        self.view2.wheelEvent = lambda event: self.zoom_views(event, self.view2)
 
         # Connect the view1's mouse events to the pan_views function
-        self.view1.mousePressEvent = lambda event: self.pan_views(event)
-        self.view1.mouseMoveEvent = lambda event: self.pan_views(event)
-        self.view1.mouseReleaseEvent = lambda event: self.pan_views(event)
+        self.view1.mousePressEvent = lambda event: self.pan_views(event, self.view1)
+        self.view1.mouseMoveEvent = lambda event: self.pan_views(event, self.view1)
+        self.view1.mouseReleaseEvent = lambda event: self.pan_views(event, self.view1)
+        self.view2.mousePressEvent = lambda event: self.pan_views(event, self.view2)
+        self.view2.mouseMoveEvent = lambda event: self.pan_views(event, self.view2)
+        self.view2.mouseReleaseEvent = lambda event: self.pan_views(event, self.view2)
 
         # Add the views to the layout
-        self.layout.addWidget(self.view1)
-        self.layout.addWidget(self.view2)
+        self.layout.addWidget(self.view1, 1)
+        self.layout.addWidget(self.view2, 1)
 
         # Set the central widget
         self.setLayout(self.layout)
@@ -370,6 +376,95 @@ class DualViewer(QWidget):
         # Store the zoom scale for synchronization
         self.zoom_scale = 1.0
         self.pan_origin = QPointF()
+        self._base_transform1 = QTransform()
+        self._base_transform2 = QTransform()
+        self._pan_source = None
+        self._sync_guard = False
+
+        for view in (self.view1, self.view2):
+            view.horizontalScrollBar().valueChanged.connect(
+                lambda _value, source=view: self._sync_center_from(source)
+            )
+            view.verticalScrollBar().valueChanged.connect(
+                lambda _value, source=view: self._sync_center_from(source)
+            )
+
+    @staticmethod
+    def _normalized_scene_point(view, scene_point):
+        rect = view.scene().sceneRect() if view.scene() is not None else QRectF()
+        if rect.isNull() or not rect.isValid():
+            return QPointF(0.5, 0.5)
+        return QPointF(
+            (scene_point.x() - rect.left()) / rect.width(),
+            (scene_point.y() - rect.top()) / rect.height(),
+        )
+
+    @staticmethod
+    def _scene_point_from_normalized(view, normalized_point):
+        rect = view.scene().sceneRect() if view.scene() is not None else QRectF()
+        return QPointF(
+            rect.left() + normalized_point.x() * rect.width(),
+            rect.top() + normalized_point.y() * rect.height(),
+        )
+
+    @staticmethod
+    def _viewport_fraction(view, viewport_point):
+        viewport = view.viewport()
+        return QPointF(
+            viewport_point.x() / max(1.0, float(viewport.width())),
+            viewport_point.y() / max(1.0, float(viewport.height())),
+        )
+
+    @staticmethod
+    def _place_scene_point(view, scene_point, viewport_fraction):
+        """Place a scene point at a relative position in the viewport."""
+        view.centerOn(scene_point)
+        mapped = view.mapFromScene(scene_point)
+        desired_x = viewport_fraction.x() * view.viewport().width()
+        desired_y = viewport_fraction.y() * view.viewport().height()
+        view.horizontalScrollBar().setValue(
+            view.horizontalScrollBar().value() + int(round(mapped.x() - desired_x))
+        )
+        view.verticalScrollBar().setValue(
+            view.verticalScrollBar().value() + int(round(mapped.y() - desired_y))
+        )
+
+    def _sync_focus(self, normalized_point, viewport_fraction=QPointF(0.5, 0.5)):
+        if self._sync_guard:
+            return
+        self._sync_guard = True
+        try:
+            for view in (self.view1, self.view2):
+                scene_point = self._scene_point_from_normalized(view, normalized_point)
+                self._place_scene_point(view, scene_point, viewport_fraction)
+        finally:
+            self._sync_guard = False
+
+    def _sync_center_from(self, source_view):
+        if self._sync_guard or source_view.scene() is None:
+            return
+        viewport_center = source_view.viewport().rect().center()
+        normalized = self._normalized_scene_point(
+            source_view,
+            source_view.mapToScene(viewport_center),
+        )
+        self._sync_focus(normalized)
+
+    def _fit_views(self):
+        if self.scene1.sceneRect().isNull() or self.scene2.sceneRect().isNull():
+            return
+        self.view1.resetTransform()
+        self.view2.resetTransform()
+        self.view1.fitInView(self.scene1.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self.view2.fitInView(self.scene2.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self._base_transform1 = QTransform(self.view1.transform())
+        self._base_transform2 = QTransform(self.view2.transform())
+        self._sync_focus(QPointF(0.5, 0.5))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if abs(self.zoom_scale - 1.0) < 1e-9:
+            QTimer.singleShot(0, self._fit_views)
 
     def refresh(self):
         # Create the QGraphicsScenes for each view
@@ -383,6 +478,9 @@ class DualViewer(QWidget):
         # Store the zoom scale for synchronization
         self.zoom_scale = 1.0
         self.pan_origin = QPointF()
+        self._base_transform1 = QTransform()
+        self._base_transform2 = QTransform()
+        self._pan_source = None
 
     @staticmethod
     def _load_display_pixmap(image_path, max_dim=2048):
@@ -422,59 +520,85 @@ class DualViewer(QWidget):
         # Add the images to the respective scenes
         self.scene1.addPixmap(pixmap1)
         self.scene2.addPixmap(pixmap2)
+        self.scene1.setSceneRect(QRectF(pixmap1.rect()))
+        self.scene2.setSceneRect(QRectF(pixmap2.rect()))
 
         # Fit the views to the images
-        self.view1.fitInView(self.scene1.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
-        self.view2.fitInView(self.scene2.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self._fit_views()
 
         # Reset the zoom scale and pan origin
         self.zoom_scale = 1.0
         self.pan_origin = QPointF()
 
-    def zoom_views(self, event):
-        # Get the zoom factor from the wheel event
-        zoom_factor = 1.2 ** (event.angleDelta().y() / 120.0)
-        print(zoom_factor, self.ratio)
+    def _zoom_at(self, source_view, viewport_position, zoom_factor):
+        if source_view not in (self.view1, self.view2):
+            return
+        normalized_focus = self._normalized_scene_point(
+            source_view,
+            source_view.mapToScene(viewport_position),
+        )
+        viewport_fraction = self._viewport_fraction(source_view, viewport_position)
+        new_scale = min(100.0, max(0.05, self.zoom_scale * zoom_factor))
+        if abs(new_scale - self.zoom_scale) < 1e-12:
+            return
+        self.zoom_scale = new_scale
 
-        # Calculate the new zoom scale
-        self.zoom_scale *= zoom_factor
-
-        # Zoom view1
-        view1_transform = QTransform()
+        # Scale relative to each view's fitted transform. This preserves the
+        # initial maximize-to-view behavior for differently sized images.
+        view1_transform = QTransform(self._base_transform1)
         view1_transform.scale(self.zoom_scale, self.zoom_scale)
         self.view1.setTransform(view1_transform)
 
-        # Zoom view2
-        view2_transform = QTransform()
-        view2_transform.scale(self.zoom_scale / self.ratio, self.zoom_scale / self.ratio)
+        view2_transform = QTransform(self._base_transform2)
+        view2_transform.scale(self.zoom_scale, self.zoom_scale)
         self.view2.setTransform(view2_transform)
+        self._sync_focus(normalized_focus, viewport_fraction)
 
-    def pan_views(self, event):
-        if event.buttons() == Qt.MouseButton.LeftButton:
-            if event.type() == QEvent.Type.MouseButtonPress:
-                # Store the initial mouse position for panning
-                self.pan_origin = event.pos()
-            elif event.type() == QEvent.Type.MouseMove:
-                # Calculate the delta between the current and initial mouse position
-                delta = event.pos() - self.pan_origin
+    def zoom_views(self, event, source_view=None):
+        source_view = source_view or self.view1
+        delta = event.angleDelta().y()
+        if delta == 0:
+            event.ignore()
+            return
+        position = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        self._zoom_at(source_view, position, 1.2 ** (delta / 120.0))
+        event.accept()
 
-                # Pan view1
-                view1_horizontal_scroll = self.view1.horizontalScrollBar()
-                view1_vertical_scroll = self.view1.verticalScrollBar()
-                view1_horizontal_scroll.setValue(view1_horizontal_scroll.value() - delta.x())
-                view1_vertical_scroll.setValue(view1_vertical_scroll.value() - delta.y())
+    def pan_views(self, event, source_view=None):
+        source_view = source_view or self.view1
+        pan_mask = Qt.MouseButton.MiddleButton | Qt.MouseButton.RightButton
+        if event.type() == QEvent.Type.MouseButtonPress and event.button() in (
+            Qt.MouseButton.MiddleButton,
+            Qt.MouseButton.RightButton,
+        ):
+            self.pan_origin = event.pos()
+            self._pan_source = source_view
+            event.accept()
+            return
+        if (
+            event.type() == QEvent.Type.MouseMove
+            and event.buttons() & pan_mask
+            and self._pan_source is source_view
+        ):
+            delta = event.pos() - self.pan_origin
 
-                # Pan view2
-                view2_horizontal_scroll = self.view2.horizontalScrollBar()
-                view2_vertical_scroll = self.view2.verticalScrollBar()
-                view2_horizontal_scroll.setValue(view2_horizontal_scroll.value() - delta.x())
-                view2_vertical_scroll.setValue(view2_vertical_scroll.value() - delta.y())
-
-                # Update the pan origin for the next mouse move
-                self.pan_origin = event.pos()
-            elif event.type() == event.MouseButtonRelease:
-                # Reset the pan origin
-                self.pan_origin = QPointF()
+            source_view.horizontalScrollBar().setValue(
+                source_view.horizontalScrollBar().value() - delta.x()
+            )
+            source_view.verticalScrollBar().setValue(
+                source_view.verticalScrollBar().value() - delta.y()
+            )
+            self._sync_center_from(source_view)
+            self.pan_origin = event.pos()
+            event.accept()
+            return
+        if event.type() == QEvent.Type.MouseButtonRelease and event.button() in (
+            Qt.MouseButton.MiddleButton,
+            Qt.MouseButton.RightButton,
+        ):
+            self.pan_origin = QPointF()
+            self._pan_source = None
+            event.accept()
 
 
 # LEGEND
@@ -628,20 +752,12 @@ class PhotoViewer(QGraphicsView):
         self._photo = QGraphicsPixmapItem()
         self._scene.addItem(self._photo)
         self.setScene(self._scene)
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        configure_graphics_view(self)
         self.setBackgroundBrush(QBrush(Qt.GlobalColor.transparent))
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
-
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         # Set widget attributes for transparency
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setStyleSheet("background: transparent")
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
         self.rect_meas = False
         self.point_meas = False
@@ -671,6 +787,7 @@ class PhotoViewer(QGraphicsView):
         self.pen_meas.setColor(self.meas_color)
         self.pen_meas.setCapStyle(Qt.PenCapStyle.RoundCap)
         self.pen_meas.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        self.pen_meas = make_cosmetic_pen(self.pen_meas)
 
         self.legendContainer = QLabel(self)
         self.legendLabel = QLabel(self)
@@ -746,7 +863,7 @@ class PhotoViewer(QGraphicsView):
             tick_label_pos_y = (4 - i) * tick_interval
             tick_label_pos_x = legendPixmap.width() + 10
             tick_label.move(int(tick_label_pos_x), int(tick_label_pos_y))
-            tick_label.setFont(QFont("Calibri", 10, QFont.Weight.Bold))
+            tick_label.setFont(annotation_font(bold=True))
             tick_label.setStyleSheet("background-color: rgba(255, 255, 255, 128);")
             tick_label.show()
             self.tickLabels.append(tick_label)
@@ -954,12 +1071,13 @@ class PhotoViewer(QGraphicsView):
             if isinstance(item, QGraphicsLineItem) or isinstance(item, QGraphicsRectItem) or isinstance(item,
                                                                                                         QGraphicsEllipseItem):
                 item.setPen(self.pen_meas)
+            configure_annotation_item(item)
             self._scene.addItem(item)
 
     def add_item_from_annot(self, item):
         if not isinstance(item, QGraphicsTextItem):
             item.setPen(self.pen_meas)
-
+        configure_annotation_item(item)
         self._scene.addItem(item)
 
     # IMAGE-RELATED
@@ -983,6 +1101,8 @@ class PhotoViewer(QGraphicsView):
             self._scene.addItem(self.magnifying_glass)
             # Temporarily hide the magnifying glass to avoid rendering it
             self.magnifying_glass.hide()
+            if self._zoom == 0:
+                QTimer.singleShot(0, self.fitInView)
 
         else:
             self._empty = True
@@ -1240,17 +1360,13 @@ class PhotoViewer(QGraphicsView):
 
     def fitInView(self, scale=True):
         rect = QRectF(self._photo.pixmap().rect())
-        print(rect)
         if not rect.isNull():
             self.setSceneRect(rect)
             if self.has_photo():
                 unity = self.transform().mapRect(QRectF(0, 0, 1, 1))
-                print('unity: ', unity)
                 self.scale(1 / unity.width(), 1 / unity.height())
                 viewrect = self.viewport().rect()
-                print('view: ', viewrect)
                 scenerect = self.transform().mapRect(rect)
-                print('scene: ', viewrect)
                 factor = min(viewrect.width() / scenerect.width(),
                              viewrect.height() / scenerect.height())
                 self.scale(factor, factor)

@@ -3,6 +3,7 @@
 # Standard library imports
 import csv
 import copy
+import itertools
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from PIL import Image, ImageOps, ImageFilter
 from matplotlib import cm, pyplot as plt
 import matplotlib.colors as mcol
 from scipy.signal import argrelextrema
+from scipy.optimize import least_squares
 from blend_modes import dodge, multiply, overlay, normal
 from tools.core import *
 
@@ -49,6 +51,110 @@ def _cv_read_all_path_reduced(path, reduction=2):
         return img
     except Exception:
         return cv_read_all_path(path)
+
+
+def correct_rgb_distortion(cv_img, drone_model, enabled=True):
+    """Apply the model's RGB calibration while preserving image dimensions."""
+    if not enabled or cv_img is None:
+        return cv_img
+
+    undistorter = getattr(drone_model, "rgb_undistorder", None)
+    if undistorter is None:
+        rgb_xml_path = getattr(drone_model, "rgb_xml_path", None)
+        if not rgb_xml_path:
+            raise ValueError("No RGB calibration is available for this drone model")
+        undistorter = CameraUndistorter(rgb_xml_path)
+        drone_model.rgb_undistorder = undistorter
+
+    corrected, dimensions = undistorter.undis_preserve_size(cv_img)
+    if dimensions != (cv_img.shape[1], cv_img.shape[0]):
+        raise RuntimeError("RGB lens correction unexpectedly changed image dimensions")
+    return corrected
+
+
+def read_rgb_for_processing(img_obj, reduction=None):
+    """Read the full RGB source and apply the project's optional correction."""
+    rgb_path = img_obj.rgb_path_original
+    if reduction in (2, 4, 8):
+        cv_img = _cv_read_all_path_reduced(rgb_path, reduction=reduction)
+    else:
+        cv_img = cv_read_all_path(rgb_path)
+    if cv_img is None:
+        return None
+    return correct_rgb_distortion(
+        cv_img,
+        img_obj.drone_model,
+        enabled=getattr(img_obj, "correct_rgb_distortion", False),
+    )
+
+
+def read_rgb_for_export(img_obj, undistort_rgb=False):
+    """Read an original RGB image using an explicit export correction choice."""
+    cv_img = cv_read_all_path(img_obj.rgb_path_original)
+    if cv_img is None:
+        raise ValueError(f"Could not read RGB image: {img_obj.rgb_path_original}")
+    return correct_rgb_distortion(
+        cv_img,
+        img_obj.drone_model,
+        enabled=bool(undistort_rgb),
+    )
+
+
+def rgb_crop_for_export(img_obj, undistort_rgb=False):
+    """Return an IR-matched crop honoring the batch export correction choice.
+
+    Existing project crops are reused when their correction mode matches. If
+    the user overrides the import choice, the crop is rebuilt from the source
+    RGB and resized to the established project-crop dimensions.
+    """
+    existing_crop = cv_read_all_path(img_obj.rgb_path)
+    project_mode = bool(getattr(img_obj, "correct_rgb_distortion", False))
+    requested_mode = bool(undistort_rgb)
+    if existing_crop is not None and project_mode == requested_mode:
+        return existing_crop
+
+    full_rgb = read_rgb_for_export(img_obj, undistort_rgb=requested_mode)
+    crop = match_rgb_custom_parameters_zoom(full_rgb, img_obj)
+    if crop is None or crop.size == 0:
+        raise ValueError(f"RGB matching produced an empty crop for: {img_obj.rgb_path_original}")
+    if existing_crop is not None and crop.shape[:2] != existing_crop.shape[:2]:
+        crop = cv2.resize(
+            crop,
+            (existing_crop.shape[1], existing_crop.shape[0]),
+            interpolation=cv2.INTER_AREA,
+        )
+    return crop
+
+
+def save_rgb_export(cv_img, source_path, dest_path, file_format='PNG', remove_exif=False):
+    """Save a processed RGB image, retaining source EXIF when requested."""
+    if cv_img is None or cv_img.size == 0:
+        raise ValueError(f"Cannot export an empty RGB image to: {dest_path}")
+
+    if cv_img.ndim == 2:
+        pil_image = Image.fromarray(cv_img)
+    elif cv_img.shape[2] == 4:
+        pil_image = Image.fromarray(cv2.cvtColor(cv_img, cv2.COLOR_BGRA2RGBA))
+    else:
+        pil_image = Image.fromarray(cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB))
+
+    save_kwargs = {}
+    if not remove_exif:
+        try:
+            with Image.open(source_path) as source_image:
+                exif = source_image.getexif()
+            if exif:
+                save_kwargs["exif"] = exif
+        except (OSError, ValueError):
+            pass
+
+    output_format = str(file_format).upper()
+    if output_format in ("JPG", "JPEG"):
+        if pil_image.mode not in ("RGB", "L"):
+            pil_image = pil_image.convert("RGB")
+        pil_image.save(dest_path, format="JPEG", quality=99, **save_kwargs)
+    else:
+        pil_image.save(dest_path, format="PNG", compress_level=0, **save_kwargs)
 
 # LISTS __________________________________________________
 OUT_LIM = ['continuous', 'black', 'white', 'red']
@@ -315,13 +421,15 @@ def build_compact_legend_image(custom_params, target_height):
     return legend
 
 
-def export_side_by_side(img_object, ir_path, dest_path, file_format='PNG', include_legend=False, custom_params=None):
+def export_side_by_side(img_object, ir_path, dest_path, file_format='PNG', include_legend=False,
+                        custom_params=None, cv_rgb_crop=None):
     """Export RGB crop (left) and IR image (right) in a single composed image.
 
     If include_legend is True, append a compact legend to the far right.
     """
     cv_ir = cv_read_all_path(ir_path)
-    cv_rgb_crop = cv_read_all_path(img_object.rgb_path)
+    if cv_rgb_crop is None:
+        cv_rgb_crop = cv_read_all_path(img_object.rgb_path)
 
     if cv_ir is None or cv_rgb_crop is None:
         return
@@ -357,7 +465,7 @@ def export_side_by_side(img_object, ir_path, dest_path, file_format='PNG', inclu
 class RunnerDJI(QtCore.QRunnable):
     def __init__(self, start, stop, out_folder, img_objects, ref_im, edges, edges_params, individual_settings=False,
                  undis=False, zoom=1, naming_type='rename', file_format='PNG', list_of_ir_export=['IR'],
-                 list_of_rgb_export=[], include_legend=False, remove_exif=False):
+                 list_of_rgb_export=[], include_legend=False, remove_exif=False, undistort_rgb=False):
         super().__init__()
 
         self.img_objects = img_objects
@@ -378,6 +486,7 @@ class RunnerDJI(QtCore.QRunnable):
         self.list_of_rgb_export = list_of_rgb_export
         self.include_legend = include_legend
         self.remove_exif = remove_exif
+        self.undistort_rgb = bool(undistort_rgb)
 
         self.individual_settings = individual_settings
 
@@ -507,23 +616,42 @@ class RunnerDJI(QtCore.QRunnable):
             # Export RGB Image if needed
             if rgb_subfolder:
                 _, rgb_name = os.path.split(img.rgb_path_original)
-                with Image.open(img.rgb_path_original) as rgb_im:
-                    rgb_path = os.path.join(rgb_subfolder, rgb_name[:-3] + self.file_format)
-                    if self.remove_exif:
-                        rgb_im.save(rgb_path, compress_level=0)
-                    else:
-                        exif = rgb_im.getexif()
-                        rgb_im.save(rgb_path, exif=exif, compress_level=0)
+                rgb_path = os.path.join(rgb_subfolder, rgb_name[:-3] + self.file_format)
+                if self.undistort_rgb:
+                    rgb_image = read_rgb_for_export(img, undistort_rgb=True)
+                    save_rgb_export(
+                        rgb_image,
+                        img.rgb_path_original,
+                        rgb_path,
+                        file_format=self.file_format,
+                        remove_exif=self.remove_exif,
+                    )
+                else:
+                    with Image.open(img.rgb_path_original) as rgb_im:
+                        if self.remove_exif:
+                            rgb_im.save(rgb_path, compress_level=0)
+                        else:
+                            exif = rgb_im.getexif()
+                            rgb_im.save(rgb_path, exif=exif, compress_level=0)
 
             # Export RGB Crop if needed
+            export_rgb_crop = None
             if rgb_crop_subfolder:
                 _, crop_name = os.path.split(img.rgb_path)
-                rgb_im = cv_read_all_path(img.rgb_path)
+                export_rgb_crop = rgb_crop_for_export(
+                    img,
+                    undistort_rgb=self.undistort_rgb,
+                )
                 rgb_crop_path = os.path.join(rgb_crop_subfolder, crop_name[:-3] + self.file_format)
-                cv_write_all_path(rgb_im, rgb_crop_path, extension=self.file_format)
+                cv_write_all_path(export_rgb_crop, rgb_crop_path, extension=self.file_format)
 
             # Export side-by-side (RGB crop left, IR right)
             if side_by_side_subfolder:
+                if export_rgb_crop is None:
+                    export_rgb_crop = rgb_crop_for_export(
+                        img,
+                        undistort_rgb=self.undistort_rgb,
+                    )
                 side_path = os.path.join(side_by_side_subfolder, name)
                 export_side_by_side(
                     img,
@@ -532,6 +660,7 @@ class RunnerDJI(QtCore.QRunnable):
                     file_format=self.file_format,
                     include_legend=self.include_legend,
                     custom_params=custom_params,
+                    cv_rgb_crop=export_rgb_crop,
                 )
 
         # Use ThreadPoolExecutor to process images in parallel
@@ -559,6 +688,7 @@ class RunnerMiniature(QtCore.QRunnable):
             stop,
             img_objects=None,
             overwrite_existing=False,
+            correct_rgb_distortion=False,
     ):
         super().__init__()
         self.signals = RunnerSignals()
@@ -570,6 +700,7 @@ class RunnerMiniature(QtCore.QRunnable):
         self.drone_model = drone_model
         self.img_objects = img_objects
         self.overwrite_existing = overwrite_existing
+        self.correct_rgb_distortion = bool(correct_rgb_distortion)
 
     def run(self):
         if self.img_objects is not None:
@@ -591,9 +722,13 @@ class RunnerMiniature(QtCore.QRunnable):
             if self.img_objects is not None:
                 rgb_path = item.rgb_path_original
                 params = item
+                correction_enabled = getattr(item, "correct_rgb_distortion", False)
+                correction_model = item.drone_model
             else:
                 rgb_path = item
                 params = self.drone_model
+                correction_enabled = self.correct_rgb_distortion
+                correction_model = self.drone_model
 
             _, file = os.path.split(rgb_path)
             stem, _ = os.path.splitext(file)
@@ -604,6 +739,11 @@ class RunnerMiniature(QtCore.QRunnable):
 
             reduction = 2
             cv_rgb_img = _cv_read_all_path_reduced(rgb_path, reduction=reduction)
+            cv_rgb_img = correct_rgb_distortion(
+                cv_rgb_img,
+                correction_model,
+                enabled=correction_enabled,
+            )
 
             if reduction in (2, 4, 8) and cv_rgb_img is not None:
                 scale = 1.0 / float(reduction)
@@ -663,6 +803,154 @@ def create_video(images, video_name, fps):
 
 
 # LENS RELATED METHODS (DRONE SPECIFIC) __________________________________________________
+def map_rgb_points_to_ir(rgb_points, theta, rgb_shape, ir_shape):
+    """Map full-resolution RGB points into the rendered IR coordinate system.
+
+    ``theta`` follows the alignment-dialog convention:
+    ``[zoom, y_offset, x_offset]``. The equations mirror
+    :func:`match_rgb_custom_parameters_zoom` without raster rounding.
+    """
+    points = np.asarray(rgb_points, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 2:
+        raise ValueError("RGB points must be an Nx2 array")
+
+    rgb_h, rgb_w = (float(rgb_shape[0]), float(rgb_shape[1]))
+    ir_h, ir_w = (float(ir_shape[0]), float(ir_shape[1]))
+    if min(rgb_h, rgb_w, ir_h, ir_w) <= 0:
+        raise ValueError("RGB and IR dimensions must be positive")
+
+    zoom_value, y_offset, x_offset = (float(v) for v in theta)
+    if zoom_value <= 0:
+        raise ValueError("Zoom must be positive")
+
+    aspect_factor = (rgb_w / rgb_h) / (ir_w / ir_h)
+    effective_rgb_h = rgb_h * aspect_factor
+
+    predicted = np.empty_like(points, dtype=np.float64)
+    predicted[:, 0] = (
+        ir_w / 2.0
+        + (points[:, 0] - rgb_w / 2.0 - x_offset) * ir_w * zoom_value / rgb_w
+    )
+    predicted[:, 1] = (
+        ir_h / 2.0
+        + (points[:, 1] - rgb_h / 2.0 - y_offset) * ir_h * zoom_value / effective_rgb_h
+    )
+    return predicted
+
+
+def fit_rgb_to_ir_alignment(rgb_points, ir_points, rgb_shape, ir_shape, initial_theta=None):
+    """Fit zoom and offsets from corresponding RGB/IR point pairs.
+
+    A two-point RANSAC-style seed is used when at least four pairs are
+    available, followed by bounded robust least squares. Returned residuals
+    are expressed in IR pixels and include every supplied point.
+    """
+    rgb_points = np.asarray(rgb_points, dtype=np.float64)
+    ir_points = np.asarray(ir_points, dtype=np.float64)
+    if rgb_points.shape != ir_points.shape or rgb_points.ndim != 2 or rgb_points.shape[1] != 2:
+        raise ValueError("RGB and IR points must be equally sized Nx2 arrays")
+    if len(rgb_points) < 3:
+        raise ValueError("At least three corresponding point pairs are required")
+    if not np.isfinite(rgb_points).all() or not np.isfinite(ir_points).all():
+        raise ValueError("Point coordinates must be finite")
+
+    rgb_h, rgb_w = (float(rgb_shape[0]), float(rgb_shape[1]))
+    ir_h, ir_w = (float(ir_shape[0]), float(ir_shape[1]))
+    aspect_factor = (rgb_w / rgb_h) / (ir_w / ir_h)
+    effective_rgb_h = rgb_h * aspect_factor
+
+    lower = np.array([0.1, -2.0 * rgb_h, -2.0 * rgb_w], dtype=np.float64)
+    upper = np.array([10.0, 2.0 * rgb_h, 2.0 * rgb_w], dtype=np.float64)
+
+    def analytical_seed(indices):
+        src = rgb_points[np.asarray(indices, dtype=int)]
+        dst = ir_points[np.asarray(indices, dtype=int)]
+        src_norm = np.column_stack((
+            (src[:, 0] - rgb_w / 2.0) / rgb_w,
+            (src[:, 1] - rgb_h / 2.0) / effective_rgb_h,
+        ))
+        dst_norm = np.column_stack((
+            (dst[:, 0] - ir_w / 2.0) / ir_w,
+            (dst[:, 1] - ir_h / 2.0) / ir_h,
+        ))
+        src_centered = src_norm - np.mean(src_norm, axis=0)
+        dst_centered = dst_norm - np.mean(dst_norm, axis=0)
+        denominator = float(np.sum(src_centered * src_centered))
+        if denominator <= 1e-12:
+            return None
+        zoom_value = float(np.sum(src_centered * dst_centered) / denominator)
+        if not np.isfinite(zoom_value) or zoom_value <= lower[0] or zoom_value >= upper[0]:
+            return None
+        translation = np.mean(dst_norm, axis=0) - zoom_value * np.mean(src_norm, axis=0)
+        x_offset = -translation[0] * rgb_w / zoom_value
+        y_offset = -translation[1] * effective_rgb_h / zoom_value
+        theta = np.array([zoom_value, y_offset, x_offset], dtype=np.float64)
+        return np.clip(theta, lower + 1e-9, upper - 1e-9)
+
+    seed = analytical_seed(np.arange(len(rgb_points)))
+    if seed is None and initial_theta is not None:
+        seed = np.asarray(initial_theta, dtype=np.float64)
+    if seed is None or seed.shape != (3,) or not np.isfinite(seed).all():
+        seed = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    seed = np.clip(seed, lower + 1e-9, upper - 1e-9)
+
+    # With enough pairs, search two-pair hypotheses to prevent one accidental
+    # click from pulling the robust optimizer away from the useful solution.
+    fit_indices = np.arange(len(rgb_points))
+    if len(rgb_points) >= 4:
+        best = None
+        threshold_px = max(6.0, 0.006 * max(ir_w, ir_h))
+        for pair in itertools.combinations(range(len(rgb_points)), 2):
+            candidate = analytical_seed(pair)
+            if candidate is None:
+                continue
+            predicted = map_rgb_points_to_ir(rgb_points, candidate, rgb_shape, ir_shape)
+            errors = np.linalg.norm(predicted - ir_points, axis=1)
+            inliers = errors <= threshold_px
+            count = int(np.count_nonzero(inliers))
+            if count < 3:
+                continue
+            median_error = float(np.median(errors[inliers]))
+            score = (count, -median_error)
+            if best is None or score > best[0]:
+                best = (score, candidate, np.flatnonzero(inliers))
+        if best is not None:
+            _, seed, fit_indices = best
+
+    def residuals(theta, indices):
+        predicted = map_rgb_points_to_ir(rgb_points[indices], theta, rgb_shape, ir_shape)
+        return (predicted - ir_points[indices]).reshape(-1)
+
+    result = least_squares(
+        residuals,
+        seed,
+        args=(fit_indices,),
+        bounds=(lower, upper),
+        loss="soft_l1",
+        f_scale=3.0,
+        max_nfev=1000,
+    )
+
+    theta = result.x.astype(float)
+    predicted = map_rgb_points_to_ir(rgb_points, theta, rgb_shape, ir_shape)
+    errors = np.linalg.norm(predicted - ir_points, axis=1)
+    inlier_mask = np.zeros(len(rgb_points), dtype=bool)
+    inlier_mask[fit_indices] = True
+    rms = float(np.sqrt(np.mean(np.square(errors))))
+    inlier_rms = float(np.sqrt(np.mean(np.square(errors[inlier_mask]))))
+    return {
+        "theta": theta,
+        "predicted_ir_points": predicted,
+        "errors": errors,
+        "inlier_mask": inlier_mask,
+        "rms": rms,
+        "inlier_rms": inlier_rms,
+        "max_error": float(np.max(errors)),
+        "success": bool(result.success),
+        "message": str(result.message),
+    }
+
+
 def match_rgb_custom_parameters_zoom(cv_img, drone_model):
     h2, w2 = cv_img.shape[:2]
 
@@ -980,22 +1268,24 @@ def find_local_extrema(data, order=20, max_points=4):
     return np.array(sorted_maxima), np.array(sorted_minima)
 
 def compute_delta(img_path, thermal_param):
-    raw_out = img_path[:-4] + '.raw'
-    read_dji_image(img_path, raw_out, thermal_param)
+    raw_out = Path(img_path).with_suffix('.raw')
+    read_dji_image(img_path, str(raw_out), thermal_param)
 
-    fd = open(raw_out, 'rb')
-    rows = 512
-    cols = 640
-    f = np.fromfile(fd, dtype='<f4', count=rows * cols)
-    im = f.reshape((rows, cols))
-    fd.close()
-
-    comp_tmin = np.amin(im)
-    comp_tmax = np.amax(im)
-
-    os.remove(raw_out)
-
-    return comp_tmin, comp_tmax
+    try:
+        rows, cols = infer_raw_dimensions(raw_out)
+        with open(raw_out, 'rb') as fd:
+            values = np.fromfile(fd, dtype='<f4', count=rows * cols)
+        if values.size != rows * cols:
+            raise ValueError(
+                f"RAW read truncated: expected {rows * cols} float32 values, got {values.size}"
+            )
+        image = values.reshape((rows, cols))
+        return np.amin(image), np.amax(image)
+    finally:
+        try:
+            os.remove(raw_out)
+        except OSError:
+            pass
 
 
 def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_param=None, undis=True,
@@ -1306,7 +1596,7 @@ def process_th_image_with_zoom(
 
     # read images
     if cv_rgb is None:
-        cv_rgb = cv_read_all_path(img_obj.rgb_path_original)  # read rgb image
+        cv_rgb = read_rgb_for_processing(img_obj)
     _stamp("read rgb")
     h_rgb, w_rgb = cv_rgb.shape[:2]
 
@@ -1445,7 +1735,7 @@ def process_th_image_with_zoom(
 
 def insert_th_in_rgb_fast(img_obj, ir_path, dest_path, drone_model, extension):
     # Read RGB and IR images
-    cv_rgb = cv_read_all_path(img_obj.rgb_path_original)
+    cv_rgb = read_rgb_for_processing(img_obj)
     cv_ir = cv_read_all_path(ir_path)
 
     h_rgb, w_rgb = cv_rgb.shape[:2]
@@ -1508,7 +1798,7 @@ def insert_th_in_rgb_fast(img_obj, ir_path, dest_path, drone_model, extension):
     
 def insert_th_in_rgb(img_obj, ir_path, dest_path, drone_model, extension):
     # read images
-    cv_rgb = cv_read_all_path(img_obj.rgb_path_original)  # read rgb image
+    cv_rgb = read_rgb_for_processing(img_obj)
     h_rgb, w_rgb = cv_rgb.shape[:2]
     cv_ir = cv_read_all_path(ir_path)
 

@@ -27,6 +27,7 @@ import widgets as wid
 import resources as res
 from tools import thermal_tools as tt
 from tools import ai_tools as ai
+from utils.ui import ImageGraphicsView, configure_annotation_item, make_cosmetic_pen
 from scipy.ndimage import maximum_filter, minimum_filter, zoom
 
 try:
@@ -221,30 +222,20 @@ class CustomGraphicsItem(QGraphicsItem):
         self.update()
 
 
-class FusionGraphicsView(QGraphicsView):
+class FusionGraphicsView(ImageGraphicsView):
     """Graphics view for fusion preview with wheel zoom and right-drag pan."""
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self._zoom_factor = 1.20
-        self._user_zoomed = False
-        self._is_panning = False
-        self._last_pan_pos = QPoint()
-
-        self.setRenderHint(QPainter.RenderHint.Antialiasing)
-        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setDragMode(QGraphicsView.DragMode.NoDrag)
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setStyleSheet("border: none;")
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        super().__init__(
+            parent,
+            pan_buttons=(QtCore.Qt.MouseButton.RightButton,),
+            auto_fit=True,
+            zoom_factor=1.2,
+        )
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.SmartViewportUpdate)
         self.setAutoFillBackground(True)
         self.viewport().setAutoFillBackground(True)
         self.viewport().setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
     def set_background_color(self, color: QColor):
         """Use a stable solid background color (prevents white resize artifacts)."""
@@ -256,59 +247,7 @@ class FusionGraphicsView(QGraphicsView):
         self.viewport().setStyleSheet(css)
 
     def reset_to_fit(self):
-        scene = self.scene()
-        if scene is None:
-            return
-        bounds = scene.itemsBoundingRect()
-        if not bounds.isValid() or bounds.isNull():
-            return
-        self.resetTransform()
-        self.fitInView(bounds, QtCore.Qt.AspectRatioMode.KeepAspectRatio)
-        self._user_zoomed = False
-
-    def wheelEvent(self, event):
-        if event.angleDelta().y() == 0:
-            event.ignore()
-            return
-        if event.angleDelta().y() > 0:
-            factor = self._zoom_factor
-        else:
-            factor = 1.0 / self._zoom_factor
-        self.scale(factor, factor)
-        self._user_zoomed = True
-        event.accept()
-
-    def mousePressEvent(self, event):
-        if event.button() == QtCore.Qt.MouseButton.RightButton:
-            self._is_panning = True
-            self._last_pan_pos = event.pos()
-            self.viewport().setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if self._is_panning:
-            delta = event.pos() - self._last_pan_pos
-            self._last_pan_pos = event.pos()
-            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
-            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == QtCore.Qt.MouseButton.RightButton and self._is_panning:
-            self._is_panning = False
-            self.viewport().unsetCursor()
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if not self._user_zoomed:
-            self.reset_to_fit()
+        self.fit_scene()
 
 
 class FusionTempScaleWidget(QWidget):
@@ -487,13 +426,16 @@ class HotSpotDialog(QDialog):
         self.pen = QPen()
         # self.pen.setStyle(Qt.DashDotLine)
         self.pen.setWidth(2)
+        self.pen = make_cosmetic_pen(self.pen)
 
         # Layout setup
         self.setWindowTitle("Detect Temperature Hot Spots")
         self.layout = QVBoxLayout()
 
         # Create a QGraphicsView to show the thermal image
-        self.graphics_view = QGraphicsView()
+        self.graphics_view = ImageGraphicsView(
+            pan_buttons=(Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton)
+        )
         self.scene = QGraphicsScene(self)
         self.graphics_view.setScene(self.scene)
         self.layout.addWidget(self.graphics_view)
@@ -574,9 +516,11 @@ class HotSpotDialog(QDialog):
         pixmap = QPixmap.fromImage(image)
         self.pixmap_item = QGraphicsPixmapItem(pixmap)
         self.scene.addItem(self.pixmap_item)  # Add the pixmap to the scene
+        self.scene.setSceneRect(QRectF(pixmap.rect()))
 
         # Detect local maxima and minima and display them on the image
         self.detect_hotspots()
+        self.graphics_view.mark_content_changed()
 
     def update_prominence(self):
         # Update prominence factor and refresh hot spot detection
@@ -710,6 +654,8 @@ class HotSpotDialog(QDialog):
         # Set ellipse color
         self.pen.setColor(color)
         spot.ellipse_item.setPen(self.pen)
+        configure_annotation_item(spot.ellipse_item)
+        configure_annotation_item(spot.text_item)
 
         # Add ellipse and text to the scene
         self.scene.addItem(spot.ellipse_item)
@@ -1262,11 +1208,11 @@ class AlignmentDialog(QDialog):
         self.ir_path = os.path.join(temp_folder, 'IR.JPG')
         self.rgb_path = os.path.join(temp_folder, 'RGB.JPG')
         copyfile(img_object.path, self.ir_path)
-        copyfile(img_object.rgb_path_original, self.rgb_path)
 
         tt.prepare_alignment_ir(self.img_object, self.temp_folder)
 
-        self._align_cv_rgb = tt.cv_read_all_path(self.img_object.rgb_path_original)
+        self._align_cv_rgb = tt.read_rgb_for_processing(self.img_object)
+        tt.cv_write_all_path(self._align_cv_rgb, self.rgb_path, extension='JPG')
         self._align_cv_ir = tt.cv_read_all_path(self.ir_path)
         # Cache IR edges once (IR image does not change during slider moves)
         self._align_lines_ir = tt.create_lines(self._align_cv_ir, mode=3)
@@ -1298,11 +1244,14 @@ class AlignmentDialog(QDialog):
         layout.addLayout(top_layout)
 
         # Graphics view
-        self.graphics_view = QGraphicsView()
+        self.graphics_view = ImageGraphicsView(
+            pan_buttons=(Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton)
+        )
         self.graphics_view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         top_layout.addWidget(self.graphics_view, 1)
         self.scene = QGraphicsScene()
         self.graphics_view.setScene(self.scene)
+        self._preview_view_initialized = False
 
         # Sliders and Labels for parameters
         self.sliders = []
@@ -1419,9 +1368,12 @@ class AlignmentDialog(QDialog):
         controls_layout = QHBoxLayout()
         self.live_checkbox = QCheckBox("Live processing")
         self.live_checkbox.setChecked(False)
+        self.point_match_button = QPushButton("Point-to-point matching...")
+        self.point_match_button.clicked.connect(self._open_point_to_point_matching)
         self.align_button = QPushButton("Align")
         self.align_button.clicked.connect(self._on_align_clicked)
         controls_layout.addWidget(self.live_checkbox)
+        controls_layout.addWidget(self.point_match_button)
         controls_layout.addStretch(1)
         controls_layout.addWidget(self.align_button)
         layout.addLayout(controls_layout)
@@ -1448,6 +1400,29 @@ class AlignmentDialog(QDialog):
 
     def _on_align_clicked(self):
         self.process_images(write_files=True)
+
+    def _open_point_to_point_matching(self):
+        dialog = PointToPointAlignmentDialog(
+            self.img_object,
+            self.temp_folder,
+            self._align_cv_rgb,
+            self._align_cv_ir,
+            theta=list(self.theta),
+            parent=self,
+        )
+        if not dialog.exec():
+            return
+
+        self.theta = list(dialog.theta)
+        for index, value in enumerate(self.theta):
+            slider_value = self._float_to_slider(index, value)
+            slider = self.sliders[index]
+            if slider_value < slider.minimum():
+                slider.setMinimum(slider_value)
+            if slider_value > slider.maximum():
+                slider.setMaximum(slider_value)
+            self._sync_param_widgets(index, update_slider=True)
+        self.process_images(write_files=False)
 
     def _float_to_slider(self, index, value):
         spec = self._param_specs[index]
@@ -1707,33 +1682,33 @@ class AlignmentDialog(QDialog):
 
         qimage = self.convert_np_img_to_qimage(canvas)
         self.scene.clear()
-        self.scene.addItem(QGraphicsPixmapItem(QPixmap.fromImage(qimage)))
+        pixmap = QPixmap.fromImage(qimage)
+        self.scene.addItem(QGraphicsPixmapItem(pixmap))
+        self.scene.setSceneRect(QRectF(pixmap.rect()))
+        if not self._preview_view_initialized:
+            self.graphics_view.mark_content_changed()
+            self._preview_view_initialized = True
 
 
-class _OrthoRoiView(QGraphicsView):
+class _OrthoRoiView(ImageGraphicsView):
     leftClicked = pyqtSignal(QPointF)
     rightClicked = pyqtSignal()
     rectChanged = pyqtSignal(QRectF)
     rectFinished = pyqtSignal(QRectF)
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setRenderHints(
-            QPainter.RenderHint.Antialiasing
-            | QPainter.RenderHint.SmoothPixmapTransform
+        super().__init__(
+            parent,
+            pan_buttons=(Qt.MouseButton.MiddleButton,),
+            auto_fit=True,
+            zoom_factor=1.15,
         )
-        self.setDragMode(QGraphicsView.DragMode.NoDrag)
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self._mode_provider = lambda: "polygon"
         self._rect_anchor = None
         self._rect_active = False
 
     def set_mode_provider(self, provider):
         self._mode_provider = provider
-
-    def wheelEvent(self, event):
-        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
-        self.scale(factor, factor)
 
     def mousePressEvent(self, event):
         mode = self._mode_provider()
@@ -1905,7 +1880,7 @@ class OrthoRoiDialog(QtWidgets.QDialog):
 
     def _fit_initial(self):
         self.view.resetTransform()
-        self.view.fitInView(self.scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self.view.fit_scene()
 
     def _set_info_text(self):
         if self._selection_mode == "rectangle":
@@ -2099,6 +2074,8 @@ class OrthoRoiDialog(QtWidgets.QDialog):
             r = 5.0
             circ = self.scene.addEllipse(pt.x() - r, pt.y() - r, 2 * r, 2 * r, pen_point, brush_point)
             txt = self.scene.addText(str(idx))
+            configure_annotation_item(circ)
+            configure_annotation_item(txt)
             txt.setDefaultTextColor(QColor(255, 50, 50))
             txt.setPos(pt.x() + r + 2, pt.y() - r - 2)
             self._point_items.extend([circ, txt])
@@ -2110,6 +2087,7 @@ class OrthoRoiDialog(QtWidgets.QDialog):
             pen_poly = QPen(QColor(255, 255, 0))
             pen_poly.setWidth(2)
             self._poly_item = self.scene.addPolygon(poly, pen_poly, QBrush(Qt.BrushStyle.NoBrush))
+            configure_annotation_item(self._poly_item)
 
     def _redraw_rectangle(self):
         if self._rect_item is not None and self._rect_item.scene() is not None:
@@ -2121,6 +2099,7 @@ class OrthoRoiDialog(QtWidgets.QDialog):
         pen_rect.setWidth(2)
         brush = QBrush(QColor(255, 255, 0, 40))
         self._rect_item = self.scene.addRect(self._rect_disp, pen_rect, brush)
+        configure_annotation_item(self._rect_item)
 
     def accept(self):
         had_roi = bool(self._rect_disp is not None) or bool(len(self._points_disp) > 0)
@@ -2301,35 +2280,22 @@ class OrthoImportDialog(QtWidgets.QDialog):
         return opts
 
 
-class _OrthoPointView(QGraphicsView):
+class _OrthoPointView(ImageGraphicsView):
     pointClicked = pyqtSignal(QPointF)
 
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self._zoom = 1.0
-        self.setRenderHints(
-            QPainter.RenderHint.Antialiasing
-            | QPainter.RenderHint.SmoothPixmapTransform
+        super().__init__(
+            parent,
+            pan_buttons=(Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton),
+            auto_fit=True,
+            zoom_factor=1.15,
         )
-        self.setDragMode(QGraphicsView.DragMode.NoDrag)
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-
-    def wheelEvent(self, event):
-        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
-        self._zoom *= factor
-        self.scale(factor, factor)
+        self._zoom = 1.0
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.RightButton:
-            self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-        elif event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
             self.pointClicked.emit(self.mapToScene(event.pos()))
         super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.RightButton:
-            self.setDragMode(QGraphicsView.DragMode.NoDrag)
-        super().mouseReleaseEvent(event)
 
 
 class OrthoAlignmentDialog(QtWidgets.QDialog):
@@ -2461,8 +2427,8 @@ class OrthoAlignmentDialog(QtWidgets.QDialog):
             return
         self.rgb_view.resetTransform()
         self.th_view.resetTransform()
-        self.rgb_view.fitInView(self.rgb_scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
-        self.th_view.fitInView(self.th_scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self.rgb_view.fit_scene()
+        self.th_view.fit_scene()
         self._initial_fit_done = True
 
     def _set_scene_image(self, scene, arr, rgb=True):
@@ -2487,6 +2453,8 @@ class OrthoAlignmentDialog(QtWidgets.QDialog):
         brush = QBrush(QColor(255, 220, 220, 180))
         circ = scene.addEllipse(x - r, y - r, 2 * r, 2 * r, pen, brush)
         txt = scene.addText(str(idx))
+        configure_annotation_item(circ)
+        configure_annotation_item(txt)
         txt.setDefaultTextColor(QColor(255, 40, 40))
         txt.setPos(x + r + 2, y - r - 2)
         return (circ, txt)
@@ -2643,6 +2611,443 @@ class OrthoAlignmentDialog(QtWidgets.QDialog):
         return {"affine_matrix": self._affine.tolist()}
 
 
+class PointToPointAlignmentDialog(QtWidgets.QDialog):
+    """Estimate DJI RGB/IR zoom and offsets from corresponding point pairs."""
+
+    _PAIR_COLORS = [
+        QColor(255, 70, 70),
+        QColor(70, 210, 255),
+        QColor(255, 210, 60),
+        QColor(120, 255, 120),
+        QColor(220, 100, 255),
+        QColor(255, 150, 60),
+        QColor(80, 255, 220),
+        QColor(255, 110, 190),
+    ]
+
+    def __init__(self, img_object, temp_folder, rgb_bgr, ir_bgr, theta, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Point-to-point matching")
+        self.resize(1400, 900)
+
+        self.img_object = img_object
+        self.temp_folder = temp_folder
+        self.theta = [float(v) for v in theta]
+        self.rgb_full = OrthoAlignmentDialog._ensure_rgb_uint8(rgb_bgr)
+        self.ir_full = OrthoAlignmentDialog._ensure_rgb_uint8(ir_bgr)
+        self.rgb_disp = OrthoAlignmentDialog._downscale_for_ui(self.rgb_full)
+        self.ir_disp = OrthoAlignmentDialog._downscale_for_ui(self.ir_full)
+
+        self.rgb_h_full, self.rgb_w_full = self.rgb_full.shape[:2]
+        self.ir_h_full, self.ir_w_full = self.ir_full.shape[:2]
+        self.rgb_h_disp, self.rgb_w_disp = self.rgb_disp.shape[:2]
+        self.ir_h_disp, self.ir_w_disp = self.ir_disp.shape[:2]
+
+        self.rgb_points = []
+        self.ir_points = []
+        self._rgb_markers = []
+        self._ir_markers = []
+        self._residual_items = []
+        self._fit_result = None
+
+        root = QVBoxLayout(self)
+        instruction = QLabel(
+            "Click one point in RGB, then the corresponding point in IR. "
+            "Use features visible in both images and distribute points across the frame. "
+            "Right-drag to pan and use the mouse wheel to zoom."
+        )
+        instruction.setWordWrap(True)
+        root.addWidget(instruction)
+
+        self.viewer_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.viewer_splitter.setChildrenCollapsible(False)
+        root.addWidget(self.viewer_splitter, 1)
+        self.rgb_scene = QGraphicsScene(self)
+        self.ir_scene = QGraphicsScene(self)
+        self.rgb_view = _OrthoPointView(self)
+        self.ir_view = _OrthoPointView(self)
+        for view in (self.rgb_view, self.ir_view):
+            # Ignore the scene-derived size hint: both image placeholders must
+            # receive equal space even when RGB has many more source pixels.
+            view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+            view.setMinimumSize(280, 240)
+        self.rgb_view.setScene(self.rgb_scene)
+        self.ir_view.setScene(self.ir_scene)
+        self.rgb_view.pointClicked.connect(lambda p: self._add_point("rgb", p))
+        self.ir_view.pointClicked.connect(lambda p: self._add_point("ir", p))
+        self.rgb_panel = self._build_panel("RGB image", self.rgb_view)
+        self.ir_panel = self._build_panel("Undistorted infrared image", self.ir_view)
+        self.viewer_splitter.addWidget(self.rgb_panel)
+        self.viewer_splitter.addWidget(self.ir_panel)
+        self.viewer_splitter.setStretchFactor(0, 1)
+        self.viewer_splitter.setStretchFactor(1, 1)
+        self.viewer_splitter.setSizes([1, 1])
+
+        self._set_scene_image(self.rgb_scene, self.rgb_disp)
+        self._set_scene_image(self.ir_scene, self.ir_disp)
+        self._initial_fit_done = False
+        QtCore.QTimer.singleShot(0, self._equalize_viewer_panels)
+        QtCore.QTimer.singleShot(0, self._fit_views_initial)
+
+        self.info_label = QLabel()
+        root.addWidget(self.info_label)
+        self.result_label = QLabel("Alignment has not been calculated yet.")
+        self.result_label.setWordWrap(True)
+        self.result_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        root.addWidget(self.result_label)
+
+        controls = QHBoxLayout()
+        root.addLayout(controls)
+        self.btn_clear_last = QPushButton("Remove last pair")
+        self.btn_clear_all = QPushButton("Clear all")
+        self.btn_align = QPushButton("Align")
+        self.btn_preview = QPushButton("Preview overlay")
+        self.btn_preview.setEnabled(False)
+        controls.addWidget(self.btn_clear_last)
+        controls.addWidget(self.btn_clear_all)
+        controls.addStretch(1)
+        controls.addWidget(self.btn_align)
+        controls.addWidget(self.btn_preview)
+
+        self.btn_clear_last.clicked.connect(self._clear_last_pair)
+        self.btn_clear_all.clicked.connect(self._clear_all_points)
+        self.btn_align.clicked.connect(self._align_and_preview)
+        self.btn_preview.clicked.connect(self._show_alignment_preview)
+
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.apply_button = self.button_box.button(QDialogButtonBox.StandardButton.Ok)
+        self.apply_button.setText("Apply alignment")
+        self.apply_button.setEnabled(False)
+        self.button_box.accepted.connect(self.accept)
+        self.button_box.rejected.connect(self.reject)
+        root.addWidget(self.button_box)
+        self._update_info()
+
+    @staticmethod
+    def _build_panel(title, view):
+        box = QGroupBox(title)
+        box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        layout = QVBoxLayout(box)
+        layout.addWidget(view)
+        return box
+
+    def _equalize_viewer_panels(self):
+        available = max(2, self.viewer_splitter.width() - self.viewer_splitter.handleWidth())
+        half = available // 2
+        self.viewer_splitter.setSizes([half, available - half])
+
+    @staticmethod
+    def _set_scene_image(scene, bgr):
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        qimg = QImage(
+            rgb.data,
+            rgb.shape[1],
+            rgb.shape[0],
+            rgb.strides[0],
+            QImage.Format.Format_RGB888,
+        ).copy()
+        scene.addPixmap(QPixmap.fromImage(qimg))
+        scene.setSceneRect(0, 0, rgb.shape[1], rgb.shape[0])
+
+    def _fit_views_initial(self):
+        if self._initial_fit_done:
+            return
+        self.rgb_view.resetTransform()
+        self.ir_view.resetTransform()
+        self.rgb_view.fit_scene()
+        self.ir_view.fit_scene()
+        self._initial_fit_done = True
+
+    def _pair_color(self, pair_index):
+        return self._PAIR_COLORS[pair_index % len(self._PAIR_COLORS)]
+
+    def _add_marker(self, scene, x, y, pair_index):
+        color = self._pair_color(pair_index)
+        radius = 7.0
+        pen = QPen(color)
+        pen.setWidth(3)
+        brush = QBrush(QColor(color.red(), color.green(), color.blue(), 90))
+        circle = scene.addEllipse(
+            x - radius,
+            y - radius,
+            radius * 2,
+            radius * 2,
+            pen,
+            brush,
+        )
+        text_item = scene.addText(str(pair_index + 1))
+        configure_annotation_item(circle)
+        configure_annotation_item(text_item)
+        text_item.setDefaultTextColor(color)
+        text_item.setPos(x + radius + 2, y - radius - 4)
+        circle.setZValue(10)
+        text_item.setZValue(11)
+        return circle, text_item
+
+    @staticmethod
+    def _remove_marker(scene, marker):
+        if marker is None:
+            return
+        for item in marker:
+            if item is not None and item.scene() is scene:
+                scene.removeItem(item)
+
+    def _invalidate_fit(self):
+        self._fit_result = None
+        self.apply_button.setEnabled(False)
+        self.btn_preview.setEnabled(False)
+        self.result_label.setText("Points changed. Press Align to calculate a new proposal.")
+        self._clear_residual_items()
+
+    def _add_point(self, which, scene_point):
+        expected = "rgb" if len(self.rgb_points) == len(self.ir_points) else "ir"
+        if which != expected:
+            requested = "RGB" if expected == "rgb" else "infrared"
+            self.info_label.setText(f"Select the next point in the {requested} image.")
+            return
+
+        target_scene = self.rgb_scene if which == "rgb" else self.ir_scene
+        if not target_scene.sceneRect().contains(scene_point):
+            self._update_info()
+            return
+        self._invalidate_fit()
+        if which == "rgb":
+            x = float(np.clip(scene_point.x(), 0, self.rgb_w_disp - 1))
+            y = float(np.clip(scene_point.y(), 0, self.rgb_h_disp - 1))
+            full_point = (
+                x * self.rgb_w_full / max(1, self.rgb_w_disp),
+                y * self.rgb_h_full / max(1, self.rgb_h_disp),
+            )
+            pair_index = len(self.rgb_points)
+            self.rgb_points.append(full_point)
+            self._rgb_markers.append(self._add_marker(self.rgb_scene, x, y, pair_index))
+        else:
+            x = float(np.clip(scene_point.x(), 0, self.ir_w_disp - 1))
+            y = float(np.clip(scene_point.y(), 0, self.ir_h_disp - 1))
+            full_point = (
+                x * self.ir_w_full / max(1, self.ir_w_disp),
+                y * self.ir_h_full / max(1, self.ir_h_disp),
+            )
+            pair_index = len(self.ir_points)
+            self.ir_points.append(full_point)
+            self._ir_markers.append(self._add_marker(self.ir_scene, x, y, pair_index))
+        self._update_info()
+
+    def _update_info(self):
+        complete = min(len(self.rgb_points), len(self.ir_points))
+        if len(self.rgb_points) > len(self.ir_points):
+            next_text = f"Select infrared point {len(self.rgb_points)}."
+        else:
+            next_text = f"Select RGB point {len(self.rgb_points) + 1}."
+        requirement = "Ready to align." if complete >= 3 and len(self.rgb_points) == len(self.ir_points) else "At least 3 complete pairs are required."
+        self.info_label.setText(
+            f"Complete pairs: {complete}. {next_text} {requirement}"
+        )
+        self.btn_align.setEnabled(
+            complete >= 3 and len(self.rgb_points) == len(self.ir_points)
+        )
+        self.btn_clear_last.setEnabled(bool(self.rgb_points or self.ir_points))
+        self.btn_clear_all.setEnabled(bool(self.rgb_points or self.ir_points))
+
+    def _clear_last_pair(self):
+        self._invalidate_fit()
+        if len(self.rgb_points) > len(self.ir_points):
+            self.rgb_points.pop()
+            self._remove_marker(self.rgb_scene, self._rgb_markers.pop())
+        elif self.rgb_points and self.ir_points:
+            self.rgb_points.pop()
+            self.ir_points.pop()
+            self._remove_marker(self.rgb_scene, self._rgb_markers.pop())
+            self._remove_marker(self.ir_scene, self._ir_markers.pop())
+        self._update_info()
+
+    def _clear_all_points(self):
+        self._invalidate_fit()
+        while self._rgb_markers:
+            self._remove_marker(self.rgb_scene, self._rgb_markers.pop())
+        while self._ir_markers:
+            self._remove_marker(self.ir_scene, self._ir_markers.pop())
+        self.rgb_points.clear()
+        self.ir_points.clear()
+        self._update_info()
+
+    def _clear_residual_items(self):
+        while self._residual_items:
+            item = self._residual_items.pop()
+            if item is not None and item.scene() is self.ir_scene:
+                self.ir_scene.removeItem(item)
+
+    def _draw_residuals(self):
+        self._clear_residual_items()
+        if self._fit_result is None:
+            return
+        predicted = self._fit_result["predicted_ir_points"]
+        errors = self._fit_result["errors"]
+        inliers = self._fit_result["inlier_mask"]
+        sx = self.ir_w_disp / max(1.0, float(self.ir_w_full))
+        sy = self.ir_h_disp / max(1.0, float(self.ir_h_full))
+        for index, (selected, proposed) in enumerate(zip(self.ir_points, predicted)):
+            x1, y1 = selected[0] * sx, selected[1] * sy
+            x2, y2 = proposed[0] * sx, proposed[1] * sy
+            color = QColor(80, 255, 100) if bool(inliers[index]) else QColor(255, 70, 70)
+            pen = QPen(color)
+            pen.setWidth(2)
+            line = self.ir_scene.addLine(x1, y1, x2, y2, pen)
+            radius = 4.0
+            predicted_marker = self.ir_scene.addEllipse(
+                x2 - radius,
+                y2 - radius,
+                radius * 2,
+                radius * 2,
+                pen,
+                QBrush(Qt.BrushStyle.NoBrush),
+            )
+            configure_annotation_item(line)
+            configure_annotation_item(predicted_marker)
+            tooltip = f"Pair {index + 1}: {float(errors[index]):.2f} IR pixels"
+            line.setToolTip(tooltip)
+            predicted_marker.setToolTip(tooltip)
+            line.setZValue(8)
+            predicted_marker.setZValue(9)
+            self._residual_items.extend([line, predicted_marker])
+
+    def _coverage_warning(self):
+        points = np.asarray(self.rgb_points, dtype=np.float64)
+        span_x = float(np.ptp(points[:, 0])) / max(1.0, float(self.rgb_w_full))
+        span_y = float(np.ptp(points[:, 1])) / max(1.0, float(self.rgb_h_full))
+        if span_x < 0.2 or span_y < 0.2:
+            return " Point coverage is narrow; add points farther apart for a more reliable fit."
+        return ""
+
+    def _align_and_preview(self):
+        if len(self.rgb_points) < 3 or len(self.rgb_points) != len(self.ir_points):
+            QMessageBox.warning(
+                self,
+                "Not enough points",
+                "Add at least three complete RGB/infrared point pairs.",
+            )
+            return
+        try:
+            result = tt.fit_rgb_to_ir_alignment(
+                self.rgb_points,
+                self.ir_points,
+                self.rgb_full.shape[:2],
+                self.ir_full.shape[:2],
+                initial_theta=self.theta,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Alignment failed", str(exc))
+            return
+        if not result["success"]:
+            QMessageBox.warning(self, "Alignment failed", result["message"])
+            return
+
+        self._fit_result = result
+        self.theta = [float(v) for v in result["theta"]]
+        inlier_count = int(np.count_nonzero(result["inlier_mask"]))
+        total = len(self.rgb_points)
+        self.result_label.setText(
+            f"Proposed alignment — zoom: {self.theta[0]:.5f}, "
+            f"x-offset: {self.theta[2]:.2f}, y-offset: {self.theta[1]:.2f}. "
+            f"RMS: {result['rms']:.2f} px; inlier RMS: {result['inlier_rms']:.2f} px; "
+            f"maximum: {result['max_error']:.2f} px; points used: {inlier_count}/{total}."
+            + self._coverage_warning()
+        )
+        self._draw_residuals()
+        self.apply_button.setEnabled(True)
+        self.btn_preview.setEnabled(True)
+        self._show_alignment_preview()
+
+    def _show_alignment_preview(self):
+        if self._fit_result is None:
+            return
+        try:
+            _mse, aligned_rgb, _lines_rgb, _lines_ir = tt.process_th_image_with_zoom(
+                self.img_object,
+                self.temp_folder,
+                self.theta,
+                prepare_ir=False,
+                cv_rgb=self.rgb_full,
+                cv_ir=self.ir_full,
+                write_files=False,
+                return_arrays=True,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Preview failed", str(exc))
+            return
+
+        if aligned_rgb.shape[:2] != self.ir_full.shape[:2]:
+            aligned_rgb = cv2.resize(
+                aligned_rgb,
+                (self.ir_w_full, self.ir_h_full),
+                interpolation=cv2.INTER_AREA,
+            )
+        ir_gray = cv2.cvtColor(self.ir_full, cv2.COLOR_BGR2GRAY)
+        ir_color = cv2.applyColorMap(ir_gray, cv2.COLORMAP_INFERNO)
+        blend = cv2.addWeighted(aligned_rgb, 0.55, ir_color, 0.45, 0.0)
+
+        ir_edges = tt.create_lines(self.ir_full, bil=False, mode=1)
+        edge_overlay = aligned_rgb.copy()
+        edge_overlay[ir_edges > 0] = (255, 0, 255)
+        cv2.putText(blend, "RGB / IR blend", (18, 38), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(edge_overlay, "IR edges on RGB", (18, 38), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
+        preview = np.hstack((blend, edge_overlay))
+        preview = OrthoAlignmentDialog._downscale_for_ui(preview, max_dim=2200)
+
+        preview_dialog = QDialog(self)
+        preview_dialog.setWindowTitle("Point-to-point alignment preview")
+        preview_dialog.resize(1200, 760)
+        layout = QVBoxLayout(preview_dialog)
+        label = QLabel()
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(label, 1)
+        metrics = QLabel(self.result_label.text())
+        metrics.setWordWrap(True)
+        layout.addWidget(metrics)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(preview_dialog.reject)
+        layout.addWidget(buttons)
+
+        rgb_preview = cv2.cvtColor(preview, cv2.COLOR_BGR2RGB)
+        qimg = QImage(
+            rgb_preview.data,
+            rgb_preview.shape[1],
+            rgb_preview.shape[0],
+            rgb_preview.strides[0],
+            QImage.Format.Format_RGB888,
+        ).copy()
+        pixmap = QPixmap.fromImage(qimg)
+
+        def update_pixmap():
+            label.setPixmap(
+                pixmap.scaled(
+                    label.size(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+
+        def resize_event(event):
+            update_pixmap()
+            QDialog.resizeEvent(preview_dialog, event)
+
+        preview_dialog.resizeEvent = resize_event
+        QtCore.QTimer.singleShot(0, update_pixmap)
+        preview_dialog.exec()
+
+    def accept(self):
+        if self._fit_result is None:
+            QMessageBox.warning(
+                self,
+                "Alignment not calculated",
+                "Press Align and review the proposed alignment before applying it.",
+            )
+            return
+        super().accept()
+
+
 class DialogSelectImages(QtWidgets.QDialog):
     def __init__(self, img_list, preselect_indices=None, parent=None):
         super().__init__(parent)
@@ -2684,10 +3089,45 @@ class DialogSelectImages(QtWidgets.QDialog):
         return sorted({index.row() for index in selected_indexes})
 
 
+def _configure_export_dialog_controls(dialog, rgb_undistort_default=False):
+    """Normalize export controls shared by single and batch dialogs."""
+    dialog.spinBox.setMinimumWidth(84)
+    dialog.spinBox.setMaximumWidth(120)
+    dialog.spinBox.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    dialog.spinBox.setSuffix(" x")
+    dialog.spinBox.setToolTip("Integer scale applied to exported infrared images")
+    if hasattr(dialog, "label_3"):
+        dialog.label_3.hide()
+
+    rgb_checkbox = dialog.checkBox_undis_rgb
+    rgb_checkbox.setChecked(bool(rgb_undistort_default))
+
+    def update_rgb_undistort_visibility(_checked=False):
+        has_rgb_export = any(
+            checkbox.isChecked()
+            for checkbox in (
+                dialog.checkBox_exp_rgb,
+                dialog.checkBox_exp_crop,
+                dialog.checkBox_exp_side,
+            )
+        )
+        rgb_checkbox.setVisible(has_rgb_export)
+        rgb_checkbox.setEnabled(has_rgb_export)
+
+    for checkbox in (
+        dialog.checkBox_exp_rgb,
+        dialog.checkBox_exp_crop,
+        dialog.checkBox_exp_side,
+    ):
+        checkbox.toggled.connect(update_rgb_undistort_visibility)
+    update_rgb_undistort_visibility()
+
+
 class DialogSingleImageExport(QtWidgets.QDialog):
     """Batch-style export dialog dedicated to current image only."""
 
-    def __init__(self, default_folder, parameters_style, parameters_temp, parameters_radiometric, parent=None):
+    def __init__(self, default_folder, parameters_style, parameters_temp, parameters_radiometric, parent=None,
+                 rgb_undistort_default=False):
         super().__init__(parent)
         basepath = os.path.dirname(__file__)
         basename = 'export_dialog'
@@ -2699,6 +3139,7 @@ class DialogSingleImageExport(QtWidgets.QDialog):
         self.comboBox_naming.addItems(['Rename files', 'Keep IR names', 'Match IR with RGB names'])
         self.comboBox_img_format.addItems(['PNG', 'JPG'])
         self.comboBox_export_mode.addItems(['Use current image settings', 'Use individual image settings'])
+        _configure_export_dialog_controls(self, rgb_undistort_default)
 
         # Hide multi-image selection widgets (single active image only)
         self.listView.hide()
@@ -2732,7 +3173,7 @@ class DialogBatchExport(QtWidgets.QDialog):
     """
 
     def __init__(self, img_list, default_folder, parameters_style, parameters_temp, parameters_radiometric,
-                 parent=None):
+                 parent=None, rgb_undistort_default=False):
         super().__init__(parent)
         basepath = os.path.dirname(__file__)
         basename = 'export_dialog'
@@ -2742,6 +3183,7 @@ class DialogBatchExport(QtWidgets.QDialog):
         self.comboBox_naming.addItems(['Rename files', 'Keep IR names', 'Match IR with RGB names'])
         self.comboBox_img_format.addItems(['PNG', 'JPG'])
         self.comboBox_export_mode.addItems(['Use current image settings', 'Use individual image settings'])
+        _configure_export_dialog_controls(self, rgb_undistort_default)
 
         # ListView Setup
         self.img_list = img_list
@@ -3173,6 +3615,7 @@ class MeasLineDialog(QtWidgets.QDialog):
         self.verticalLayout_2.addWidget(self.canvas)
 
         ax = self.figure.add_subplot()
+        self.axes = ax
 
         # Plot main temperature line
         ax.plot(self.x_values, self.y_values, color='#1f77b4', linewidth=2, label='Temperature')
@@ -3212,11 +3655,13 @@ class MeasLineDialog(QtWidgets.QDialog):
         ax.spines['bottom'].set_position(('outward', 5))
         ax.spines['left'].set_position(('outward', 5))
 
-        self.figure.tight_layout()
-
-        # Legend styling
-        legend = ax.legend(
-            loc='upper left',  # try 'lower left', 'center right', etc. if needed
+        # Keep the legend above the axes. ``constrained_layout`` reserves the
+        # required figure margin, so data can never be hidden by the legend.
+        _handles, labels = ax.get_legend_handles_labels()
+        self.legend = ax.legend(
+            loc='lower center',
+            bbox_to_anchor=(0.5, 1.02),
+            ncol=max(1, min(3, len(labels))),
             fontsize=9,
             frameon=True,
             facecolor='white',
@@ -3497,36 +3942,14 @@ class Meas3dDialog(QtWidgets.QDialog):
         self.matplot_c.figure.canvas.draw_idle()
 
 
-class ZoomableGraphicsView(QGraphicsView):
+class ZoomableGraphicsView(ImageGraphicsView):
     def __init__(self, parent=None):
-        super().__init__(parent)
-        self._zoom_factor = 1.25  # Factor for zooming in/out
-        self._current_zoom = 0  # Keep track of current zoom level
-        self._zoom_clamp_min = -10  # Min zoom level
-        self._zoom_clamp_max = 10  # Max zoom level
-
-        # Enable antialiasing and smooth pixmap transformation
-        self.setRenderHint(QPainter.RenderHint.Antialiasing)
-        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-
-    def wheelEvent(self, event):
-        """
-        Override the wheel event to zoom in or out on scroll.
-        """
-        if event.angleDelta().y() > 0:
-            self.zoom_in()
-        else:
-            self.zoom_out()
-
-    def zoom_in(self):
-        if self._current_zoom < self._zoom_clamp_max:
-            self.scale(self._zoom_factor, self._zoom_factor)
-            self._current_zoom += 1
-
-    def zoom_out(self):
-        if self._current_zoom > self._zoom_clamp_min:
-            self.scale(1 / self._zoom_factor, 1 / self._zoom_factor)
-            self._current_zoom -= 1
+        super().__init__(
+            parent,
+            pan_buttons=(Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton),
+            auto_fit=True,
+            zoom_factor=1.25,
+        )
 
 
 class DetectionDialog(QDialog):
@@ -3610,7 +4033,7 @@ class DetectionDialog(QDialog):
 
         # Convert QRect to QRectF for setSceneRect
         self.graphics_view.setSceneRect(QRectF(pixmap.rect()))
-        self.graphics_view.fitInView(self.image_item, Qt.AspectRatioMode.KeepAspectRatio)
+        self.graphics_view.mark_content_changed()
 
     def add_class(self):
         class_name = self.class_input.text().strip()
@@ -3672,6 +4095,7 @@ class DetectionDialog(QDialog):
 
             rect_item = QGraphicsRectItem(rect)
             rect_item.setPen(pen)
+            configure_annotation_item(rect_item, minimum_pen_width=2.0)
 
             self.scene.addItem(rect_item)
             self.rect_items.append(rect_item)  # Store the rectangle for later highlighting
@@ -3703,7 +4127,7 @@ class DetectionDialog(QDialog):
             global_index_counter += 1
 
         # Refit the view to account for the bounding boxes
-        self.graphics_view.fitInView(self.scene.itemsBoundingRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self.graphics_view.fit_scene()
         self.model.setHorizontalHeaderLabels(["Detections"])
 
     def open_context_menu(self, position: QPoint):
@@ -3775,7 +4199,7 @@ class DetectionDialog(QDialog):
         """
         # Clear previous bold rectangles
         for rect_item in self.rect_items:
-            rect_item.setPen(QPen(rect_item.pen().color(), 5))  # Reset to normal width
+            rect_item.setPen(make_cosmetic_pen(QPen(rect_item.pen().color(), 5)))
 
         # Get the index of the selected item
         selected_index = selected.indexes()[0] if selected.indexes() else None
@@ -3795,7 +4219,7 @@ class DetectionDialog(QDialog):
                 rect_item = self.rect_items[global_index]
                 pen = QPen(rect_item.pen().color())
                 pen.setWidth(20)  # Make the rectangle outline bold
-                rect_item.setPen(pen)
+                rect_item.setPen(make_cosmetic_pen(pen))
         elif not selected_index.parent().isValid():  # This is a top-level (class) item
             class_item = self.model.itemFromIndex(selected_index)
             # Iterate through all children (detections) of the class and highlight their rectangles
@@ -3807,7 +4231,7 @@ class DetectionDialog(QDialog):
                     rect_item = self.rect_items[global_index]
                     pen = QPen(rect_item.pen().color())
                     pen.setWidth(20)  # Make the rectangle outline bold
-                    rect_item.setPen(pen)
+                    rect_item.setPen(make_cosmetic_pen(pen))
 
 
 class CustomPaletteDialog(QDialog):

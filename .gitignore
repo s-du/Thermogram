@@ -51,6 +51,7 @@ exports/
 out/
 output/
 
-# Tests
-tests/
+# Test runtime artifacts
+tests/_runtime/*
+!tests/_runtime/.gitkeep
 upoming.MD

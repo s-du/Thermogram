@@ -22,6 +22,12 @@ class ThermalConfig(BaseModel):
     M4T_RGB_XML: Path = Path('resources/other/rgb_cam_calib_m4t_opencv.xml')
     M4T_IR_XML: Path = Path('resources/other/cam_calib_m4t_opencv.xml')
 
+    H30T_RGB_XML: Path = Path('resources/other/rgb_cam_calib_h30t_opencv.xml')
+    H30T_IR_XML: Path = Path('resources/other/cam_calib_h30t_opencv.xml')
+
+    M5T_RGB_XML: Path = Path('resources/other/rgb_cam_calib_m5t_opencv.xml')
+    M5T_IR_XML: Path = Path('resources/other/cam_calib_m5t_opencv.xml')
+
     # Default thermal parameters
     DEFAULT_EMISSIVITY: float = 0.95
     DEFAULT_DISTANCE: float = 5.0

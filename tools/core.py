@@ -18,6 +18,7 @@ from PyQt6.QtGui import QImage, QPainter, QPixmap
 import subprocess
 from types import SimpleNamespace
 from tools import thermal_tools as tt
+from utils.ui import configure_annotation_item
 
 
 # Paths
@@ -36,6 +37,16 @@ m4t_rgb_xml_path = res.find('other/rgb_cam_calib_m4t_opencv.xml')
 
 h30t_ir_xml_path = res.find('other/cam_calib_h30t_opencv.xml')
 h30t_rgb_xml_path = res.find('other/rgb_cam_calib_h30t_opencv.xml')
+
+m5t_ir_xml_path = res.find('other/cam_calib_m5t_opencv.xml')
+m5t_rgb_xml_path = res.find('other/rgb_cam_calib_m5t_opencv.xml')
+
+
+THERMAL_JPEG_RESOLUTIONS = {
+    (640, 512),
+    (1280, 1024),
+    (2560, 2048),
+}
 
 
 #  PATH FUNCTIONS __________________________________________________
@@ -73,17 +84,23 @@ def list_th_rgb_images_from_res(img_folder):
     for file in os.listdir(img_folder):
         path = os.path.join(img_folder, file)
 
-        if file.endswith('.jpg') or file.endswith('.JPG'):
+        if file.lower().endswith(('.jpg', '.jpeg')):
             with Image.open(path) as im:
                 w, h = im.size
 
-            if w == 640 or w == 1280:
+            upper_name = file.upper()
+            # DJI may save a digitally upscaled presentation JPEG, while the
+            # radiometric data exposed by the SDK remains at sensor resolution.
+            # Accept every supported presentation size here; raw dimensions are
+            # determined independently after SDK extraction.
+            if ('_W' in upper_name) or ('_V' in upper_name):
+                list_rgb_paths.append(path)
+            elif '_Z' in upper_name:
+                list_z_paths.append(path)
+            elif (w, h) in THERMAL_JPEG_RESOLUTIONS:
                 list_ir_paths.append(path)
             else:
-                if ('_W' in file) or ('_V' in file):
-                    list_rgb_paths.append(path)
-                elif '_Z' in file:
-                    list_z_paths.append(path)
+                continue
 
     list_ir_paths.sort()
     list_rgb_paths.sort()
@@ -301,54 +318,57 @@ def read_dji_image(img_in, raw_out, param={'emissivity': 0.95, 'distance': 5, 'h
     return exif
 
 
+def infer_raw_dimensions(raw_path: Path) -> tuple[int, int]:
+    """Infer ``(rows, columns)`` from a DJI float32 RAW output file."""
+    size_bytes = os.path.getsize(raw_path)
+    if size_bytes % 4 != 0:
+        raise ValueError(f"Unexpected RAW byte size (not float32-aligned): {size_bytes} bytes")
+
+    n_pixels = size_bytes // 4
+
+    known = [
+        (512, 640),
+        (1024, 1280),
+    ]
+    for rows, cols in known:
+        if rows * cols == n_pixels:
+            return rows, cols
+
+    root = int(np.sqrt(n_pixels))
+    candidates = []
+    for rows in range(max(1, root), 0, -1):
+        if n_pixels % rows != 0:
+            continue
+        cols = n_pixels // rows
+        candidates.append((rows, cols))
+
+    if not candidates:
+        raise ValueError(f"Could not infer RAW dimensions from pixel count: {n_pixels}")
+
+    def score(pair: tuple[int, int]) -> float:
+        rows, cols = pair
+        if rows <= 0 or cols <= 0:
+            return float('inf')
+        aspect = cols / rows
+        aspect_penalty = abs(aspect - 1.25)
+        mult_penalty = ((rows % 16) != 0) + ((cols % 16) != 0)
+        orientation_penalty = 1 if cols < rows else 0
+        return aspect_penalty * 10 + mult_penalty + orientation_penalty
+
+    best_rows, best_cols = min(candidates, key=score)
+    return int(best_rows), int(best_cols)
+
+
 def extract_raw_data(param, ir_img_path, undistorder_ir):
-    def infer_dimensions_from_raw_file(raw_path: Path) -> tuple[int, int]:
-        size_bytes = os.path.getsize(raw_path)
-        if size_bytes % 4 != 0:
-            raise ValueError(f"Unexpected RAW byte size (not float32-aligned): {size_bytes} bytes")
-
-        n_pixels = size_bytes // 4
-
-        known = [
-            (512, 640),
-            (1024, 1280),
-        ]
-        for r, c in known:
-            if r * c == n_pixels:
-                return r, c
-
-        root = int(np.sqrt(n_pixels))
-        candidates = []
-        for r in range(max(1, root), 0, -1):
-            if n_pixels % r != 0:
-                continue
-            c = n_pixels // r
-            candidates.append((r, c))
-
-        if not candidates:
-            raise ValueError(f"Could not infer RAW dimensions from pixel count: {n_pixels}")
-
-        def score(pair: tuple[int, int]) -> float:
-            r, c = pair
-            if r <= 0 or c <= 0:
-                return float('inf')
-            aspect = c / r
-            aspect_penalty = abs(aspect - 1.25)
-            mult_penalty = ((r % 16) != 0) + ((c % 16) != 0)
-            orientation_penalty = 1 if c < r else 0
-            return aspect_penalty * 10 + mult_penalty + orientation_penalty
-
-        best_r, best_c = min(candidates, key=score)
-        return int(best_r), int(best_c)
 
     # Step 1: Create raw file
     _, filename = os.path.split(str(ir_img_path))
-    new_raw_path = Path(str(ir_img_path)[:-4] + '.raw')
+    new_raw_path = Path(ir_img_path).with_suffix('.raw')
     _ = read_dji_image(str(ir_img_path), str(new_raw_path), param=param)
 
     try:
         t0 = time.perf_counter()
-        rows, cols = infer_dimensions_from_raw_file(new_raw_path)
+        rows, cols = infer_raw_dimensions(new_raw_path)
         _tlog(f"infer raw dims: {(time.perf_counter() - t0) * 1000:.1f} ms ({filename})")
 
         t1 = time.perf_counter()
@@ -375,28 +395,69 @@ def extract_raw_data(param, ir_img_path, undistorder_ir):
 # CORE CLASSES _____________________________________
 class CameraUndistorter:
     def __init__(self, xml_path):
-        self.K, self.d = self.read_matrices(xml_path)
+        self.K, self.d, self.calibration_size = self.read_matrices(xml_path)
         self._cache = {}
+        self._preserve_size_cache = {}
 
     def read_matrices(self, xml_path):
         cv_file = cv2.FileStorage(xml_path, cv2.FILE_STORAGE_READ)
-        K = cv_file.getNode("Camera_Matrix").mat()
-        d = cv_file.getNode("Distortion_Coefficients").mat()
-        cv_file.release()
+        try:
+            K = cv_file.getNode("Camera_Matrix").mat()
+            d = cv_file.getNode("Distortion_Coefficients").mat()
+            calibration_width = int(cv_file.getNode("image_Width").real())
+            calibration_height = int(cv_file.getNode("image_Height").real())
+        finally:
+            cv_file.release()
 
-        return K, d
+        if K is None or d is None:
+            raise ValueError(f"Invalid OpenCV calibration file: {xml_path}")
+
+        calibration_size = None
+        if calibration_width > 0 and calibration_height > 0:
+            calibration_size = (calibration_width, calibration_height)
+
+        return K, d, calibration_size
+
+    def camera_matrix_for_size(self, width, height):
+        """Return intrinsics scaled from the XML size to ``width`` x ``height``."""
+        if self.calibration_size is None:
+            return self.K
+
+        calibration_width, calibration_height = self.calibration_size
+        if (width, height) == self.calibration_size:
+            return self.K
+
+        scale_x = float(width) / float(calibration_width)
+        scale_y = float(height) / float(calibration_height)
+        source_aspect = float(calibration_width) / float(calibration_height)
+        target_aspect = float(width) / float(height)
+        if not np.isclose(source_aspect, target_aspect, rtol=0.0, atol=1e-3):
+            raise ValueError(
+                "Calibration and input image aspect ratios differ: "
+                f"{calibration_width}x{calibration_height} vs {width}x{height}"
+            )
+
+        scaled = self.K.copy()
+        scaled[0, 0] *= scale_x
+        scaled[0, 1] *= scale_x
+        scaled[0, 2] *= scale_x
+        scaled[1, 0] *= scale_y
+        scaled[1, 1] *= scale_y
+        scaled[1, 2] *= scale_y
+        return scaled
 
     def undis(self, cv_img):
         h, w = cv_img.shape[:2]
 
         cache_key = (w, h)
         if cache_key not in self._cache:
-            newcam, roi = cv2.getOptimalNewCameraMatrix(self.K, self.d, (w, h), 1, (w, h))
-            self._cache[cache_key] = (newcam, roi)
-        newcam, roi = self._cache[cache_key]
+            camera_matrix = self.camera_matrix_for_size(w, h)
+            newcam, roi = cv2.getOptimalNewCameraMatrix(camera_matrix, self.d, (w, h), 1, (w, h))
+            self._cache[cache_key] = (camera_matrix, newcam, roi)
+        camera_matrix, newcam, roi = self._cache[cache_key]
 
         # Undistort image
-        dest = cv2.undistort(cv_img, self.K, self.d, None, newcam)
+        dest = cv2.undistort(cv_img, camera_matrix, self.d, None, newcam)
 
         # Crop the image based on the region of interest (ROI)
         x, y, w_roi, h_roi = roi
@@ -408,11 +469,53 @@ class CameraUndistorter:
 
         return dest, dim
 
+    def undis_preserve_size(self, cv_img):
+        """Undistort an image without changing its raster dimensions.
+
+        RGB alignment offsets are expressed in source-image pixels.  Keeping
+        the original camera matrix as the output matrix preserves that pixel
+        coordinate system as closely as possible and, unlike :meth:`undis`,
+        deliberately does not crop OpenCV's valid-pixel ROI.
+        """
+        if cv_img is None or cv_img.size == 0:
+            raise ValueError("Cannot undistort an empty image")
+
+        height, width = cv_img.shape[:2]
+        cache_key = (width, height)
+        cached_maps = self._preserve_size_cache.get(cache_key)
+        if cached_maps is None:
+            camera_matrix = self.camera_matrix_for_size(width, height)
+            map_x, map_y = cv2.initUndistortRectifyMap(
+                camera_matrix,
+                self.d,
+                None,
+                camera_matrix,
+                (width, height),
+                cv2.CV_16SC2,
+            )
+            # A full-resolution M4T map is large. Keep only the most recently
+            # used resolution (normally miniature or full size), rather than
+            # retaining both for the lifetime of the project.
+            self._preserve_size_cache.clear()
+            self._preserve_size_cache[cache_key] = (map_x, map_y)
+        else:
+            map_x, map_y = cached_maps
+        dest = cv2.remap(
+            cv_img,
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+        )
+        return dest, (width, height)
+
 
 class DroneModel:
     def __init__(self, name):
+        self.name = name
         if name == 'MAVIC2-ENTERPRISE-ADVANCED':
             self.ir_xml_path = m2t_ir_xml_path
+            self.rgb_xml_path = m2t_rgb_xml_path
             undistorder_ir = CameraUndistorter(self.ir_xml_path)
             sample_ir_path = res.find('img/M2EA_IR.JPG')
             cv_ir = cv_read_all_path(sample_ir_path)
@@ -432,6 +535,7 @@ class DroneModel:
 
         elif name == 'M3T':
             self.ir_xml_path = m3t_ir_xml_path
+            self.rgb_xml_path = m3t_rgb_xml_path
             undistorder_ir = CameraUndistorter(self.ir_xml_path)
             sample_ir_path = res.find('img/M3T_IR.JPG')
             cv_ir = cv_read_all_path(sample_ir_path)
@@ -449,6 +553,7 @@ class DroneModel:
 
         elif name == 'M30T':
             self.ir_xml_path = m30t_ir_xml_path
+            self.rgb_xml_path = m30t_rgb_xml_path
             undistorder_ir = CameraUndistorter(self.ir_xml_path)
             sample_ir_path = res.find('img/M30T_IR.JPG')
             cv_ir = cv_read_all_path(sample_ir_path)
@@ -466,6 +571,7 @@ class DroneModel:
 
         elif name == 'M4T':
             self.ir_xml_path = m4t_ir_xml_path
+            self.rgb_xml_path = m4t_rgb_xml_path
             undistorder_ir = CameraUndistorter(self.ir_xml_path)
             sample_ir_path = res.find('img/M4T_IR.JPG')
             cv_ir = cv_read_all_path(sample_ir_path)
@@ -487,6 +593,7 @@ class DroneModel:
 
         elif name == 'H30T':
             self.ir_xml_path = h30t_ir_xml_path
+            self.rgb_xml_path = h30t_rgb_xml_path
             undistorder_ir = CameraUndistorter(self.ir_xml_path)
             sample_ir_path = res.find('img/H30T_IR.JPG')
             cv_ir = cv_read_all_path(sample_ir_path)
@@ -498,13 +605,39 @@ class DroneModel:
             self.aspect_factor = (4000 / 3000) / (
                     self.dim_undis_ir[0] / self.dim_undis_ir[1])
             # read focal parameters
-            cv_file = cv2.FileStorage(m4t_ir_xml_path, cv2.FILE_STORAGE_READ)
+            cv_file = cv2.FileStorage(h30t_ir_xml_path, cv2.FILE_STORAGE_READ)
             self.K_ir = cv_file.getNode("Camera_Matrix").mat()
             self.d_ir = cv_file.getNode("Distortion_Coefficients").mat()
             self.extend = 2.23
             self.x_offset = 7.1
             self.y_offset = -50.3
             self.zoom = 2.23
+
+        elif name in ('M5T', 'M5TS'):
+            self.ir_xml_path = m5t_ir_xml_path
+            self.rgb_xml_path = m5t_rgb_xml_path
+            undistorder_ir = CameraUndistorter(self.ir_xml_path)
+            sample_ir_path = res.find('img/M5T_IR.JPG')
+            cv_ir = cv_read_all_path(sample_ir_path)
+            if cv_ir is None:
+                raise FileNotFoundError(f"Could not read M5T sample image: {sample_ir_path}")
+
+            _, self.dim_undis_ir = undistorder_ir.undis(cv_ir)
+            self.aspect_factor = (4096 / 3072) / (
+                    self.dim_undis_ir[0] / self.dim_undis_ir[1])
+            cv_file = cv2.FileStorage(m5t_ir_xml_path, cv2.FILE_STORAGE_READ)
+            self.K_ir = cv_file.getNode("Camera_Matrix").mat()
+            self.d_ir = cv_file.getNode("Distortion_Coefficients").mat()
+            cv_file.release()
+            self.extend = 0.3504
+            self.x_offset = 2.8
+            self.y_offset = 24.6
+            self.zoom = 2.36
+
+        else:
+            raise ValueError(f"Unsupported DJI thermal camera model: {name!r}")
+
+        self.rgb_undistorder = CameraUndistorter(self.rgb_xml_path)
 
 
 class ProcessedIm:
@@ -520,6 +653,7 @@ class ProcessedIm:
             x_offset=None,
             y_offset=None,
             extend=None,
+            correct_rgb_distortion=False,
     ):
         # General infos
         self.path = path
@@ -544,6 +678,7 @@ class ProcessedIm:
         self.y_offset = drone_model.y_offset if y_offset is None else y_offset
         self.extend = getattr(drone_model, "extend", None) if extend is None else extend
         self.dim_undis_ir = getattr(drone_model, 'dim_undis_ir', None)
+        self.correct_rgb_distortion = bool(correct_rgb_distortion)
 
         # IR infos
         self.thermal_param = {'emissivity': 0.95, 'distance': 5, 'humidity': 50, 'reflection': 25}
@@ -650,7 +785,7 @@ class ProcessedIm:
 
         # The DJI SDK always writes <image_stem>.raw next to the source image,
         # ignoring any custom -o path.  Reuse the standard .raw path sequentially.
-        raw_path = Path(str(self.path)[:-4] + '.raw')
+        raw_path = Path(self.path).with_suffix('.raw')
 
         def cost(refl_temp):
             trial_param = dict(self.thermal_param)
@@ -950,6 +1085,8 @@ class PointMeas:
         self.text_item.setPos(self.qpoint)
         self.text_item.setHtml(
             f"<div style='background-color:rgba(255, 255, 255, 0.3);'>{temp:.2f}{suffix}</div>")
+        configure_annotation_item(self.ellipse_item)
+        configure_annotation_item(self.text_item)
 
 
 class LineMeas:
@@ -1056,6 +1193,8 @@ class LineMeas:
             text.setHtml(
                 f"<div style='background-color:rgba(255, 255, 255, 0.3);'>{temp_str}</div>"
             )
+            configure_annotation_item(ellipse)
+            configure_annotation_item(text)
 
             self.spot_items.append(ellipse)
             self.text_items.append(text)
@@ -1247,6 +1386,8 @@ class RectMeas:
         text_item.setPos(qpoint)
         text_item.setHtml(
             "<div style='background-color:rgba(255, 255, 255, 0.3);'>" + string + "</div>")
+        configure_annotation_item(ellipse_item)
+        configure_annotation_item(text_item)
 
         self.text_items.append(text_item)
         self.ellipse_items.append(ellipse_item)

@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<opencv_storage>
+<calibration_Time>"Tue Sep 29 13:54:08 2026"</calibration_Time>
+<image_Width>4096</image_Width>
+<image_Height>3072</image_Height>
+<Camera_Matrix type_id="opencv-matrix">
+  <rows>3</rows>
+  <cols>3</cols>
+  <dt>d</dt>
+  <data>
+    2.72436599999999999e+03 0. 2.04750000000000000e+03 0.
+    2.72436599999999999e+03 1.53550000000000000e+03 0. 0. 1.</data></Camera_Matrix>
+<Distortion_Coefficients type_id="opencv-matrix">
+  <rows>5</rows>
+  <cols>1</cols>
+  <dt>d</dt>
+  <data>
+    7.31203539999999846e-02 -1.48017641999999949e-01 -1.61767000000000757e-04 -9.16810000000002899e-05
+    1.02244591999999954e-01</data></Distortion_Coefficients>
+</opencv_storage>

@@ -125,6 +125,16 @@
           </widget>
          </item>
          <item>
+          <widget class="QCheckBox" name="checkBox_undis_rgb">
+           <property name="text">
+            <string>Undistort RGB images</string>
+           </property>
+           <property name="toolTip">
+            <string>Apply the selected drone's RGB camera calibration while preserving the original image dimensions.</string>
+           </property>
+          </widget>
+         </item>
+         <item>
           <spacer name="verticalSpacer_2">
            <property name="orientation">
             <enum>Qt::Vertical</enum>
@@ -175,11 +185,17 @@
        </item>
        <item>
         <widget class="QSpinBox" name="spinBox">
-         <property name="maximumSize">
-          <size>
-           <width>50</width>
-           <height>16777215</height>
-          </size>
+          <property name="minimumSize">
+           <size>
+            <width>84</width>
+            <height>0</height>
+           </size>
+          </property>
+          <property name="maximumSize">
+           <size>
+            <width>120</width>
+            <height>16777215</height>
+           </size>
          </property>
          <property name="maximum">
           <number>5</number>
