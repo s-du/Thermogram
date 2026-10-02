@@ -870,7 +870,8 @@ class ImageFusionDialog(QtWidgets.QDialog):
         root_layout.addWidget(self.buttonBox)
 
         # Load images
-        colorPixmap = QPixmap(img_object.rgb_path)
+        self.rgb_crop_path = tt.full_rgb_crop_path(img_object)
+        colorPixmap = QPixmap(self.rgb_crop_path)
         thermalPixmap = QPixmap(self.ir_path)
 
         # Create custom graphics items
@@ -1136,7 +1137,7 @@ class ImageFusionDialog(QtWidgets.QDialog):
             self.colorImageItem.setPixmap(QPixmap.fromImage(gray_pixmap), rescale=False)
         else:
             # Restore original color image
-            colorPixmap = QPixmap(self.img_object.rgb_path)  # Assuming img_object is accessible
+            colorPixmap = QPixmap(self.rgb_crop_path)
             self.colorImageItem.setPixmap(colorPixmap, rescale=False)
         self.colorImageItem.update()
 

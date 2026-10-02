@@ -763,10 +763,10 @@ class DualViewer(QWidget):
         self._pan_source = None
 
     @staticmethod
-    def _load_display_pixmap(image_path, max_dim=2048):
-        cv_img = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
+    def _load_display_image(image_path, max_dim=2048, processing="color"):
+        cv_img = tt.cv_read_all_path(image_path)
         if cv_img is None:
-            return QPixmap(str(image_path))
+            return QImage(str(image_path))
 
         if cv_img.ndim == 2:
             cv_img = cv2.cvtColor(cv_img, cv2.COLOR_GRAY2BGR)
@@ -775,20 +775,50 @@ class DualViewer(QWidget):
 
         h, w = cv_img.shape[:2]
         m = max(h, w)
-        if m > max_dim:
+        if max_dim is not None and m > max_dim:
             scale = float(max_dim) / float(m)
             new_w = max(1, int(round(w * scale)))
             new_h = max(1, int(round(h * scale)))
             cv_img = cv2.resize(cv_img, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
+        cv_img = DualViewer._process_rgb_display(cv_img, processing)
         rgb = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
-        qimg = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888).copy()
-        return QPixmap.fromImage(qimg)
+        return QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888).copy()
 
-    def load_images_from_path(self, image_path1, image_path2):
-        # Load lightweight display pixmaps to avoid huge-image crashes.
-        pixmap1 = self._load_display_pixmap(image_path1)
+    @staticmethod
+    def _load_display_pixmap(image_path, max_dim=2048, processing="color"):
+        return QPixmap.fromImage(DualViewer._load_display_image(image_path, max_dim, processing))
+
+    @staticmethod
+    def _process_rgb_display(cv_img, processing):
+        """Apply an RGB display effect without changing crop geometry."""
+        if processing not in ("grayscale", "sobel"):
+            return cv_img
+        gray = cv2.cvtColor(cv_img, cv2.COLOR_BGR2GRAY)
+        if processing == "sobel":
+            gray = cv2.GaussianBlur(gray, (3, 3), 0)
+            dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+            dy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+            magnitude = cv2.magnitude(dx, dy)
+            maximum = float(magnitude.max())
+            gray = (magnitude * (255.0 / maximum)).astype(np.uint8) if maximum > 0 else np.zeros_like(gray)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+    def load_images_from_path(self, image_path1, image_path2, rgb_mode="color", preserve_navigation=False):
+        # Bound ordinary previews; full-resolution RGB retains all crop pixels.
+        pixmap1 = self._load_display_pixmap(
+            image_path1,
+            max_dim=None if rgb_mode in ("full", "grayscale", "sobel") else 2048,
+            processing=rgb_mode,
+        )
         pixmap2 = self._load_display_pixmap(image_path2)
+        self.load_images_from_pixmaps(pixmap1, pixmap2, preserve_navigation=preserve_navigation)
+
+    def load_images_from_pixmaps(self, pixmap1, pixmap2, preserve_navigation=False):
+        previous_zoom = self.zoom_scale
+        previous_focus = self._normalized_scene_point(
+            self.view1, self.view1.mapToScene(self.view1.viewport().rect().center())
+        ) if preserve_navigation else None
         w1 = max(1, pixmap1.width())
         w2 = max(1, pixmap2.width())
         self.ratio = w2 / w1
@@ -809,6 +839,9 @@ class DualViewer(QWidget):
         # Reset the zoom scale and pan origin
         self.zoom_scale = 1.0
         self.pan_origin = QPointF()
+        if previous_focus is not None:
+            self._zoom_at(self.view1, self.view1.viewport().rect().center(), previous_zoom)
+            self._sync_focus(previous_focus)
 
     def _zoom_at(self, source_view, viewport_position, zoom_factor):
         if source_view not in (self.view1, self.view2):
@@ -882,6 +915,33 @@ class DualViewer(QWidget):
 
 
 # LEGEND
+class RGBPreviewSignals(QObject):
+    ready = pyqtSignal(object)
+    failed = pyqtSignal(str)
+    finished = pyqtSignal()
+
+
+class FullRGBPreviewWorker(QRunnable):
+    """Decode/correct/crop and compute display effects away from the GUI thread."""
+    def __init__(self, img_object, mode):
+        super().__init__()
+        self.img_object = img_object
+        self.mode = mode
+        self.signals = RGBPreviewSignals()
+
+    def run(self):
+        try:
+            path = tt.full_rgb_crop_path(self.img_object)
+            image = DualViewer._load_display_image(path, max_dim=None, processing=self.mode)
+            if image.isNull():
+                raise ValueError("Could not load the full-resolution RGB crop")
+            self.signals.ready.emit(image)
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+        finally:
+            self.signals.finished.emit()
+
+
 class LegendContainer(QGraphicsRectItem):
     def __init__(self, width, height, radius, parent=None):
         super().__init__(parent)

@@ -1209,6 +1209,7 @@ class RectMeas:
         self.coords = []
         self.data_roi = []
         self.th_norm = []
+        self.roi_rgb = None
         self.has_rgb = True
 
         self.tmin = 0
@@ -1247,6 +1248,7 @@ class RectMeas:
         return x1, y1, x2, y2
 
     def compute_data(self, coords, raw_data, rgb_path, ir_path):
+        self.roi_rgb = None
         p1 = coords[0]
         p2 = coords[1]
 
@@ -1283,18 +1285,21 @@ class RectMeas:
                 roi_rgb = np.empty((0, 0, 3), dtype=np.uint8)
                 return roi_ir, roi_rgb
             h_rgb, w_rgb = cv_rgb.shape[:2]
-            scale = w_rgb / w_ir
-            crop_tl, crop_tr = get_corresponding_crop_rectangle(p1, p2, scale)
+            scale_x = w_rgb / w_ir
+            scale_y = h_rgb / h_ir
             rgb_x1, rgb_y1, rgb_x2, rgb_y2 = self._normalized_clipped_rect(
-                QPointF(crop_tl[0], crop_tl[1]),
-                QPointF(crop_tr[0], crop_tr[1]),
+                QPointF(p1[0] * scale_x, p1[1] * scale_y),
+                QPointF(p2[0] * scale_x, p2[1] * scale_y),
                 w_rgb,
                 h_rgb
             )
-            roi_rgb = cv_rgb[rgb_y1:rgb_y2, rgb_x1:rgb_x2]
+            # Keep only the selected native-resolution area on the annotation;
+            # a NumPy view would retain the entire large RGB crop in memory.
+            roi_rgb = cv_rgb[rgb_y1:rgb_y2, rgb_x1:rgb_x2].copy()
         else:
             roi_rgb = None
 
+        self.roi_rgb = roi_rgb
         return roi_ir, roi_rgb
 
     @staticmethod

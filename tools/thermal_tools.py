@@ -5,6 +5,10 @@ import csv
 import copy
 import itertools
 import time
+import hashlib
+import json
+import tempfile
+from threading import Lock
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from types import SimpleNamespace
 from PIL import Image, ImageOps, ImageFilter
@@ -100,29 +104,74 @@ def read_rgb_for_export(img_obj, undistort_rgb=False):
     )
 
 
-def rgb_crop_for_export(img_obj, undistort_rgb=False):
-    """Return an IR-matched crop honoring the batch export correction choice.
+_RGB_CROP_LOCKS = tuple(Lock() for _ in range(16))
 
-    Existing project crops are reused when their correction mode matches. If
-    the user overrides the import choice, the crop is rebuilt from the source
-    RGB and resized to the established project-crop dimensions.
+
+def full_rgb_crop_path(img_obj, undistort_rgb=None):
+    """Lazily cache a lossless, native-resolution crop aligned to the IR.
+
+    ``rgb_path`` remains the import miniature. No source decoding or cache
+    creation occurs until a full crop is requested by a consumer.
+    Orthomosaics already contain an aligned crop and must not be cropped again.
     """
-    existing_crop = cv_read_all_path(img_obj.rgb_path)
-    project_mode = bool(getattr(img_obj, "correct_rgb_distortion", False))
-    requested_mode = bool(undistort_rgb)
-    if existing_crop is not None and project_mode == requested_mode:
-        return existing_crop
+    if getattr(img_obj, "is_ortho", False):
+        return os.path.abspath(img_obj.rgb_path)
+    source = getattr(img_obj, "rgb_path_original", "")
+    if not source:
+        if not getattr(img_obj, "rgb_path", ""):
+            return ""
+        raise ValueError("The original RGB image is required for a full-resolution crop")
+    source = os.path.abspath(source)
+    source_stat = os.stat(source)
+    correction = bool(getattr(img_obj, "correct_rgb_distortion", False)) if undistort_rgb is None else bool(undistort_rgb)
+    calibration = getattr(getattr(img_obj, "drone_model", None), "rgb_xml_path", "") if correction else ""
+    calibration_stat = os.stat(calibration) if calibration else None
+    settings = {
+        "version": 1,
+        "source": source,
+        "source_stat": (source_stat.st_size, source_stat.st_mtime_ns),
+        "zoom": img_obj.zoom,
+        "x_offset": img_obj.x_offset,
+        "y_offset": img_obj.y_offset,
+        "dim_undis_ir": img_obj.dim_undis_ir,
+        "correct_rgb_distortion": correction,
+        "calibration": calibration,
+        "calibration_stat": (calibration_stat.st_size, calibration_stat.st_mtime_ns) if calibration_stat else None,
+    }
+    key = hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
+    miniature = getattr(img_obj, "rgb_path", "")
+    cache_dir = os.path.join(os.path.dirname(os.path.abspath(miniature or source)), "full_resolution")
+    destination = os.path.join(cache_dir, f"rgb_full_{key}.png")
+    # Striped locks bound bookkeeping even for datasets containing thousands
+    # of images, and prevent concurrent consumers from decoding the same source.
+    with _RGB_CROP_LOCKS[int(key[:2], 16) % len(_RGB_CROP_LOCKS)]:
+        if os.path.isfile(destination):
+            return destination
+        rgb = read_rgb_for_export(img_obj, undistort_rgb=correction)
+        crop = match_rgb_custom_parameters_zoom(rgb, img_obj)
+        if crop is None or crop.size == 0:
+            raise ValueError(f"RGB matching produced an empty crop for: {source}")
+        os.makedirs(cache_dir, exist_ok=True)
+        success, encoded = cv2.imencode(".png", crop, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        if not success:
+            raise ValueError(f"Could not encode full RGB crop: {source}")
+        # Publish atomically so other consumers never read an incomplete file.
+        with tempfile.NamedTemporaryFile(dir=cache_dir, suffix=".tmp", delete=False) as temporary:
+            temporary_path = temporary.name
+            temporary.write(encoded.tobytes())
+        try:
+            os.replace(temporary_path, destination)
+        finally:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
+        return destination
 
-    full_rgb = read_rgb_for_export(img_obj, undistort_rgb=requested_mode)
-    crop = match_rgb_custom_parameters_zoom(full_rgb, img_obj)
+
+def rgb_crop_for_export(img_obj, undistort_rgb=False):
+    """Export a native-resolution crop with the chosen RGB lens correction."""
+    crop = cv_read_all_path(full_rgb_crop_path(img_obj, undistort_rgb=undistort_rgb))
     if crop is None or crop.size == 0:
         raise ValueError(f"RGB matching produced an empty crop for: {img_obj.rgb_path_original}")
-    if existing_crop is not None and crop.shape[:2] != existing_crop.shape[:2]:
-        crop = cv2.resize(
-            crop,
-            (existing_crop.shape[1], existing_crop.shape[0]),
-            interpolation=cv2.INTER_AREA,
-        )
     return crop
 
 
@@ -607,7 +656,7 @@ def export_side_by_side(img_object, ir_path, dest_path, file_format='PNG', inclu
     """
     cv_ir = cv_read_all_path(ir_path)
     if cv_rgb_crop is None:
-        cv_rgb_crop = cv_read_all_path(img_object.rgb_path)
+        cv_rgb_crop = cv_read_all_path(full_rgb_crop_path(img_object))
 
     if cv_ir is None or cv_rgb_crop is None:
         return
@@ -1724,7 +1773,7 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
         ed_met, ed_col, ed_bil, ed_blur, ed_bl_sz, ed_op = edge_params
         drone_model_name = get_drone_model_from_exif(exif)
         drone_model = DroneModel(drone_model_name)
-        cv_match_rgb_img = cv_read_all_path(img_object.rgb_path)
+        cv_match_rgb_img = cv_read_all_path(full_rgb_crop_path(img_object))
 
         # Use the extracted mode directly
         edged_image = add_lines_from_rgb(dest_path, cv_match_rgb_img, drone_model, mode=ed_met, color=ed_col,

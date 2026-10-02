@@ -2,6 +2,7 @@ import sys
 import shutil
 import types
 import unittest
+import tempfile
 from pathlib import Path
 from unittest import mock
 
@@ -17,7 +18,8 @@ for function_name in ("info", "error", "debug", "warning"):
 sys.modules["utils.logger"] = logger_stub
 
 from tools import thermal_tools as tt
-from tools.core import CameraUndistorter, DroneModel, infer_raw_dimensions
+from tools.core import CameraUndistorter, DroneModel, ProcessedIm, RectMeas, infer_raw_dimensions
+from PyQt6.QtCore import QPointF
 
 
 RUNTIME_DIR = Path(__file__).parent / "_runtime"
@@ -113,12 +115,73 @@ class ThermalResolutionTests(unittest.TestCase):
             existing = tt.rgb_crop_for_export(image, undistort_rgb=False)
             corrected = tt.rgb_crop_for_export(image, undistort_rgb=True)
 
-            self.assertEqual(existing.shape, (16, 20, 3))
+            expected = tt.match_rgb_custom_parameters_zoom(tt.cv_read_all_path(source_path), image)
+            self.assertEqual(existing.shape, expected.shape)
+            np.testing.assert_array_equal(existing, expected)
             self.assertEqual(corrected.shape, existing.shape)
             self.assertGreater(int(np.count_nonzero(corrected)), 0)
         finally:
             source_path.unlink(missing_ok=True)
             crop_path.unlink(missing_ok=True)
+
+    def test_full_rgb_crop_is_lazy_reused_and_invalidated_by_alignment(self):
+        with tempfile.TemporaryDirectory(dir=RUNTIME_DIR) as folder:
+            source_path = Path(folder) / "rgb.png"
+            preview_path = Path(folder) / "rgb_preview.png"
+            yy, xx = np.indices((160, 240))
+            source = np.dstack((xx, yy, xx // 2)).astype(np.uint8)
+            tt.cv_write_all_path(source, source_path)
+            tt.cv_write_all_path(np.zeros((24, 32, 3), dtype=np.uint8), preview_path)
+            model = types.SimpleNamespace(zoom=2.0, x_offset=0, y_offset=0, dim_undis_ir=(80, 60))
+            with mock.patch.object(tt, "read_rgb_for_export", wraps=tt.read_rgb_for_export) as read_source:
+                image = ProcessedIm("unused_ir.jpg", str(preview_path), str(source_path), None, model, delayed_compute=True)
+                self.assertEqual(read_source.call_count, 0)
+                self.assertFalse((Path(folder) / "full_resolution").exists())
+                first = tt.full_rgb_crop_path(image)
+                second = tt.full_rgb_crop_path(image)
+                self.assertEqual(first, second)
+                self.assertEqual(read_source.call_count, 1)
+                np.testing.assert_array_equal(tt.cv_read_all_path(first), source[35:125, 60:180])
+                self.assertEqual(tt.cv_read_all_path(preview_path).shape, (24, 32, 3))
+                image.x_offset = 10
+                third = tt.full_rgb_crop_path(image)
+                self.assertNotEqual(third, first)
+                self.assertEqual(read_source.call_count, 2)
+                np.testing.assert_array_equal(tt.cv_read_all_path(third), source[35:125, 70:190])
+
+                source[:, :, 0] = 0
+                tt.cv_write_all_path(source, source_path)
+                fourth = tt.full_rgb_crop_path(image)
+                self.assertNotEqual(fourth, third)
+                self.assertEqual(read_source.call_count, 3)
+
+    def test_rect_measurement_stores_native_rgb_roi_without_full_image_reference(self):
+        with tempfile.TemporaryDirectory(dir=RUNTIME_DIR) as folder:
+            rgb_path = Path(folder) / "rgb.png"
+            ir_path = Path(folder) / "ir.png"
+            rgb = np.full((300, 400, 3), 120, dtype=np.uint8)
+            tt.cv_write_all_path(rgb, rgb_path)
+            tt.cv_write_all_path(np.zeros((60, 80, 3), dtype=np.uint8), ir_path)
+            annotation = RectMeas(None)
+            _, roi_rgb = annotation.compute_data(
+                [QPointF(10, 12), QPointF(30, 32)],
+                np.zeros((60, 80), dtype=np.float32),
+                str(rgb_path.resolve()), str(ir_path),
+            )
+            self.assertEqual(roi_rgb.shape, (100, 100, 3))
+            self.assertIs(annotation.roi_rgb, roi_rgb)
+            self.assertTrue(roi_rgb.flags.owndata)
+
+    def test_import_miniature_worker_does_not_request_full_crops(self):
+        with tempfile.TemporaryDirectory(dir=RUNTIME_DIR) as folder:
+            model = types.SimpleNamespace(zoom=2.0, x_offset=0, y_offset=0, dim_undis_ir=(80, 60))
+            worker = tt.RunnerMiniature(["source.jpg"], model, 60, folder, 0, 100)
+            with mock.patch.object(tt, "_cv_read_all_path_reduced", return_value=np.zeros((160, 240, 3), dtype=np.uint8)) as reduced:
+                with mock.patch.object(tt, "full_rgb_crop_path") as full:
+                    worker.run()
+            reduced.assert_called_once_with("source.jpg", reduction=2)
+            full.assert_not_called()
+            self.assertFalse((Path(folder) / "full_resolution").exists())
 
     def test_export_legends_follow_selected_style_and_stay_outside_image(self):
         image = np.full((240, 320, 3), 80, dtype=np.uint8)

@@ -18,6 +18,7 @@ from docx.oxml.ns import qn
 from docx.oxml import OxmlElement
 from docx.table import _Cell
 from .core import ProcessedIm, cv_read_all_path
+from .thermal_tools import full_rgb_crop_path
 
 STYLE_TEMPLATES = {
     "modern_blue": {
@@ -614,7 +615,7 @@ def create_word_report(
             doc.add_heading('RGB Image', level=3)
             try:
                 # Try to safely add the RGB image
-                safe_add_image_to_doc(doc, pim.rgb_path, width=Inches(4))
+                safe_add_image_to_doc(doc, full_rgb_crop_path(pim), width=Inches(4))
             except Exception as e:
                 # If RGB image fails, add a note
                 doc.add_paragraph(f"[RGB image could not be displayed: {str(e)}]", style='Normal')

@@ -323,19 +323,20 @@ class DroneIrWindow(QMainWindow):
             self.dual_viewer = wid.DualViewer()
             self.verticalLayout_10.addWidget(self.dual_viewer)
 
-            # Dual viewer: RGB crop resolution selector (fast miniature vs full resolution).
-            self.label_dual_rgb_resolution = QLabel("RGB crop resolution:")
-            self.comboBox_dual_rgb_resolution = QComboBox()
+            # Reuse the RGB-side header selector instead of adding a footer.
+            self.comboBox_dual_rgb_resolution = self.comboBox_view_3
+            self.comboBox_dual_rgb_resolution.setEnabled(True)
+            self.comboBox_dual_rgb_resolution.setMaximumWidth(16777215)
             self.comboBox_dual_rgb_resolution.setMinimumWidth(190)
+            self.comboBox_dual_rgb_resolution.setToolTip("RGB crop resolution and display processing")
             self.comboBox_dual_rgb_resolution.addItems([
                 "Fast (resized crop)",
                 "Full resolution crop",
+                "Black & White",
+                "Edge detection (Sobel)",
             ])
-            dual_res_layout = QHBoxLayout()
-            dual_res_layout.addWidget(self.label_dual_rgb_resolution)
-            dual_res_layout.addWidget(self.comboBox_dual_rgb_resolution)
-            dual_res_layout.addStretch(1)
-            self.verticalLayout_10.addLayout(dual_res_layout)
+            self.comboBox_view_2.setMaximumWidth(16777215)
+            self.comboBox_view_2.addItem("Thermal image")
 
         except Exception as e:
             error(f"Failed to initialize UI components: {str(e)}")
@@ -1170,43 +1171,14 @@ class DroneIrWindow(QMainWindow):
         tt.create_vector_plot(self.work_image)
 
     def _get_current_rgb_path_for_measurements(self):
-        """Resolve a valid RGB image path for ROI extraction dialogs."""
+        """Use the aligned full crop for ROI extraction, regardless of view mode."""
         if not self.has_rgb or self.work_image is None:
             return ''
-
-        candidates = [
-            getattr(self.work_image, "rgb_path", ""),
-            getattr(self.work_image, "rgb_path_original", ""),
-        ]
-
-        for p in candidates:
-            if not p:
-                continue
-            # Accept absolute existing path first.
-            if os.path.isabs(p) and os.path.exists(p):
-                return p
-            # Try resolving relative to main folder.
-            if self.main_folder:
-                p2 = os.path.join(self.main_folder, p)
-                if os.path.exists(p2):
-                    return p2
-
-        # Legacy fallback for DJI path arrays.
         try:
-            idx = int(self.active_image)
-            if 0 <= idx < len(self.rgb_imgs):
-                if self.rgb_folder:
-                    p = os.path.join(self.rgb_folder, self.rgb_imgs[idx])
-                    if os.path.exists(p):
-                        return os.path.abspath(p)
-                if self.main_folder:
-                    p2 = os.path.join(self.main_folder, self.rgb_imgs[idx])
-                    if os.path.exists(p2):
-                        return os.path.abspath(p2)
-        except Exception:
-            pass
-
-        return ''
+            return tt.full_rgb_crop_path(self.work_image)
+        except (OSError, ValueError) as exc:
+            warning(f"Could not load full RGB crop for measurements: {exc}")
+            return ''
 
     def _get_scene_to_raw_scale(self):
         """Return (sx, sy) mapping from displayed scene pixels to raw thermal pixels."""
@@ -1304,7 +1276,7 @@ class DroneIrWindow(QMainWindow):
         # bring data 3d figure
         if self.has_rgb:
             dialog = dia.Meas3dDialog(new_rect_annot, temp_unit=self.temp_unit)
-            dialog.dual_view.load_images_from_path(roi_rgb_path, roi_ir_path)
+            dialog.dual_view.load_images_from_path(roi_rgb_path, roi_ir_path, rgb_mode="full")
         else:
             dialog = dia.Meas3dDialog_simple(new_rect_annot, temp_unit=self.temp_unit)
 
@@ -1602,7 +1574,7 @@ class DroneIrWindow(QMainWindow):
 
                         dialog = dia.Meas3dDialog(interest, temp_unit=self.temp_unit)
                         if roi_rgb_path:
-                            dialog.dual_view.load_images_from_path(roi_rgb_path, roi_ir_path)
+                            dialog.dual_view.load_images_from_path(roi_rgb_path, roi_ir_path, rgb_mode="full")
 
                     else:
                         dialog = dia.Meas3dDialog_simple(interest, temp_unit=self.temp_unit)
@@ -3017,77 +2989,72 @@ class DroneIrWindow(QMainWindow):
     def on_dual_rgb_resolution_changed(self):
         if self.skip_update or self.work_image is None or not self.has_rgb:
             return
-        # Keep main-view behavior, but also force dual viewer reload even when
-        # current main view branch does not call create_th_img_preview().
-        self.update_img_preview(refresh_dual=True)
         try:
-            dual_rgb_path = self._get_selected_rgb_crop_path()
             ir_preview_path = getattr(self, "dest_path_post", "")
-            if dual_rgb_path and ir_preview_path and os.path.exists(dual_rgb_path) and os.path.exists(ir_preview_path):
-                self.dual_viewer.refresh()
-                self.dual_viewer.load_images_from_path(dual_rgb_path, ir_preview_path)
-        except Exception:
-            # Best effort only; main refresh path above already handles fallback.
-            pass
+            if ir_preview_path and os.path.exists(ir_preview_path):
+                self._load_dual_preview(ir_preview_path, preserve_navigation=True)
+            else:
+                self.update_img_preview(refresh_dual=True)
+        except Exception as exc:
+            warning(f"Could not update Dual View RGB display: {exc}")
 
-    def _get_selected_rgb_crop_path(self):
-        """Return RGB crop path according to selected resolution mode."""
-        if self.work_image is None:
-            return ''
-        if self.is_ortho_mode:
-            return self._get_display_safe_path(
-                self.work_image.rgb_path,
-                cache_tag=f"ortho_rgb_{self.active_image}",
-                max_dim=2048,
-            )
+    def _dual_rgb_display_mode(self):
+        return ("color", "full", "grayscale", "sobel")[
+            self.comboBox_dual_rgb_resolution.currentIndex()
+        ]
 
-        use_full_res = (
-            hasattr(self, "comboBox_dual_rgb_resolution")
-            and self.comboBox_dual_rgb_resolution.currentIndex() == 1
+    def _load_dual_preview(self, ir_path, preserve_navigation=False):
+        """Show a lightweight crop immediately, and upgrade on a background worker."""
+        request_id = getattr(self, "_dual_rgb_request_id", 0) + 1
+        self._dual_rgb_request_id = request_id
+        self._dual_rgb_pending = None
+        self.dual_viewer.load_images_from_path(
+            self.work_image.rgb_path, ir_path, preserve_navigation=preserve_navigation
         )
+        mode = self._dual_rgb_display_mode()
+        if mode == "color":
+            return
+        # Snapshot alignment values: editing alignment while a worker runs must
+        # not cause a partially old/partially new crop to be published.
+        self._dual_rgb_pending = (request_id, self.work_image, copy.copy(self.work_image), ir_path, mode)
+        self.statusbar.showMessage("Preparing full-resolution RGB view…")
+        self._start_dual_rgb_preview()
 
-        if not use_full_res:
-            return self.work_image.rgb_path
+    def _start_dual_rgb_preview(self):
+        if getattr(self, "_dual_rgb_worker", None) is not None:
+            return
+        request = getattr(self, "_dual_rgb_pending", None)
+        if request is None:
+            return
+        self._dual_rgb_pending = None
+        if self.work_image is not request[1] or request[0] != self._dual_rgb_request_id or not self.has_rgb:
+            return
+        worker = wid.FullRGBPreviewWorker(request[2], request[4])
+        self._dual_rgb_worker = worker
+        worker.signals.ready.connect(lambda image: self._accept_dual_rgb_preview(request, image))
+        worker.signals.failed.connect(lambda message: self._dual_rgb_preview_failed(request, message))
+        worker.signals.finished.connect(self._finish_dual_rgb_preview)
+        self.__pool.start(worker)
 
-        try:
-            os.makedirs(self.preview_folder, exist_ok=True)
-            src_rgb_path = getattr(self.work_image, "rgb_path_original", "") or getattr(self.work_image, "rgb_path", "")
-            if not src_rgb_path or not os.path.exists(src_rgb_path):
-                return self.work_image.rgb_path
+    def _accept_dual_rgb_preview(self, request, image):
+        if request[0] != self._dual_rgb_request_id or self.work_image is not request[1] or not self.has_rgb:
+            return
+        thermal = wid.DualViewer._load_display_pixmap(request[3])
+        self.dual_viewer.load_images_from_pixmaps(
+            QPixmap.fromImage(image), thermal, preserve_navigation=True
+        )
+        self.statusbar.showMessage("Ready", 1500)
 
-            settings = {
-                "rgb_original": src_rgb_path,
-                "zoom": getattr(self.work_image, "zoom", None),
-                "x_offset": getattr(self.work_image, "x_offset", None),
-                "y_offset": getattr(self.work_image, "y_offset", None),
-                "dim_undis_ir": getattr(self.work_image, "dim_undis_ir", None),
-                "correct_rgb_distortion": getattr(self.work_image, "correct_rgb_distortion", False),
-            }
-            key_src = json.dumps(settings, sort_keys=True, default=str).encode("utf-8")
-            key = hashlib.md5(key_src).hexdigest()[:12]
-            dest_path = os.path.join(self.preview_folder, f'rgb_crop_full_{self.active_image}_{key}.JPG')
+    def _dual_rgb_preview_failed(self, request, message):
+        if request[0] == self._dual_rgb_request_id and self.work_image is request[1]:
+            warning(f"Could not prepare full RGB view: {message}")
+            self.statusbar.showMessage(f"Full RGB view unavailable: {message}", 5000)
 
-            if not os.path.exists(dest_path):
-                cv_rgb = tt.read_rgb_for_processing(self.work_image)
-                if cv_rgb is None or cv_rgb.size == 0:
-                    return self.work_image.rgb_path
-
-                rgb_crop = tt.match_rgb_custom_parameters_zoom(cv_rgb, self.work_image)
-                if rgb_crop is None or rgb_crop.size == 0:
-                    return self.work_image.rgb_path
-
-                tt.cv_write_all_path(rgb_crop, dest_path, extension='JPG')
-                if not os.path.exists(dest_path):
-                    return self.work_image.rgb_path
-                probe = QPixmap(dest_path)
-                if probe.isNull():
-                    return self.work_image.rgb_path
-                self._preview_cache_files.append(dest_path)
-
-            return dest_path
-        except Exception:
-            # Fallback to the fast/resized crop if full-resolution generation fails.
-            return self.work_image.rgb_path
+    def _finish_dual_rgb_preview(self):
+        self._dual_rgb_worker = None
+        # Only the latest pending request is processed when the user browses
+        # rapidly; there is never one full-resolution job per dataset image.
+        self._start_dual_rgb_preview()
 
     def compose_pic(self):
         self.work_image.nb_custom_imgs += 1
@@ -3462,6 +3429,10 @@ class DroneIrWindow(QMainWindow):
         settings = {
             "img_path": getattr(img, "path", ""),
             "rgb_path": getattr(img, "rgb_path", ""),
+            "rgb_alignment": (
+                img.zoom, img.x_offset, img.y_offset, img.dim_undis_ir,
+                getattr(img, "correct_rgb_distortion", False),
+            ) if self.edges else None,
             "tmin": getattr(img, "tmin_shown", None),
             "tmax": getattr(img, "tmax_shown", None),
             "colormap": getattr(img, "colormap", None),
@@ -3520,8 +3491,7 @@ class DroneIrWindow(QMainWindow):
             if refresh_dual:
                 # reset the dual viewer
                 self.dual_viewer.refresh()
-            dual_rgb_path = self._get_selected_rgb_crop_path()
-            self.dual_viewer.load_images_from_path(dual_rgb_path, display_ir_path)
+            self._load_dual_preview(display_ir_path)
             self.dual_viewer.set_legend_pixmap(
                 self.viewer.legendLabel.pixmap(),
                 visible=self.checkBox_legend.isChecked(),
@@ -3559,7 +3529,7 @@ class DroneIrWindow(QMainWindow):
         self.current_view = copy.deepcopy(v)
 
         if v == 1:  # if rgb view
-            rgb_path = self._get_selected_rgb_crop_path()
+            rgb_path = tt.full_rgb_crop_path(self.work_image)
             self.viewer.setPhoto(QPixmap(rgb_path))
             # scale view
             self.viewer.fitInView()
@@ -3617,7 +3587,7 @@ class DroneIrWindow(QMainWindow):
     # AI METHODS __________________________________________________________________________
     def detect_object(self):
         if self.work_image:
-            dialog = dia.DetectionDialog(self.work_image.rgb_path, self)
+            dialog = dia.DetectionDialog(tt.full_rgb_crop_path(self.work_image), self)
             dialog.box_exported.connect(self.prepare_box_measurements)  # Connect the signal to your method
             dialog.exec()
 
@@ -3627,7 +3597,7 @@ class DroneIrWindow(QMainWindow):
         target_dim = drone_model.dim_undis_ir  # (width, height) of IR image
 
         # Step 2: Get the original RGB image dimensions
-        rgb_image = QImage(self.work_image.rgb_path)
+        rgb_image = QImage(tt.full_rgb_crop_path(self.work_image))
         input_dim = (rgb_image.width(), rgb_image.height())
 
         # Step 3: Map the QRectF from RGB to IR coordinates

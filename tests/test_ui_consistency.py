@@ -2,13 +2,14 @@ import os
 import sys
 import types
 import unittest
+from unittest.mock import patch, Mock
 from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 
-from PyQt6.QtCore import QPoint, QRectF, Qt
+from PyQt6.QtCore import QPoint, QRectF, Qt, QSignalBlocker
 from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -31,6 +32,7 @@ from utils.config import config
 from widgets import (
     DualViewer,
     PhotoViewer,
+    FullRGBPreviewWorker,
     build_compact_temperature_legend_pixmap,
     populate_colormap_combobox,
 )
@@ -232,6 +234,103 @@ class UiConsistencyTests(unittest.TestCase):
         left = preview.pixelColor(4, preview.height() // 2)
         right = preview.pixelColor(preview.width() - 5, preview.height() // 2)
         self.assertNotEqual(left, right)
+
+    def test_dual_rgb_display_effects_preserve_alignment_and_source(self):
+        rgb = np.zeros((80, 120, 3), dtype=np.uint8)
+        rgb[:, 60:] = (20, 100, 220)
+        original = rgb.copy()
+        grayscale = DualViewer._process_rgb_display(rgb, "grayscale")
+        edges = DualViewer._process_rgb_display(rgb, "sobel")
+
+        np.testing.assert_array_equal(rgb, original)
+        self.assertEqual(grayscale.shape, rgb.shape)
+        self.assertEqual(edges.shape, rgb.shape)
+        np.testing.assert_array_equal(grayscale[:, :, 0], grayscale[:, :, 1])
+        self.assertGreater(int(edges[:, 58:62].max()), 0)
+        self.assertEqual(int(edges[:, :55].max()), 0)
+        self.assertEqual(int(edges[:, 65:].max()), 0)
+        flat = np.full_like(rgb, 100)
+        self.assertEqual(int(DualViewer._process_rgb_display(flat, "sobel").max()), 0)
+
+    def test_dual_rgb_mode_change_preserves_zoom_and_focus(self):
+        rgb = QPixmap(1200, 800)
+        rgb.fill(Qt.GlobalColor.white)
+        thermal = QPixmap(600, 400)
+        thermal.fill(Qt.GlobalColor.gray)
+        viewer = DualViewer()
+        viewer.resize(1000, 600)
+        viewer.show()
+        self.app.processEvents()
+        with patch.object(DualViewer, "_load_display_pixmap", side_effect=[rgb, thermal, rgb, thermal]):
+            viewer.load_images_from_path("rgb", "thermal")
+            viewer._zoom_at(viewer.view1, viewer.view1.viewport().rect().center(), 3.0)
+            viewer._sync_focus(viewer._normalized_scene_point(viewer.view1, QPoint(720, 360)))
+            focus = viewer._normalized_scene_point(
+                viewer.view1, viewer.view1.mapToScene(viewer.view1.viewport().rect().center())
+            )
+            viewer.load_images_from_path("rgb", "thermal", rgb_mode="sobel", preserve_navigation=True)
+
+        self.assertEqual(viewer.zoom_scale, 3.0)
+        for view in (viewer.view1, viewer.view2):
+            actual = viewer._normalized_scene_point(view, view.mapToScene(view.viewport().rect().center()))
+            self.assertAlmostEqual(actual.x(), focus.x(), delta=0.005)
+            self.assertAlmostEqual(actual.y(), focus.y(), delta=0.005)
+        viewer.close()
+
+    def test_full_rgb_requests_keep_only_latest_pending_view(self):
+        from main import DroneIrWindow
+        window = DroneIrWindow()
+        window.work_image = SimpleNamespace(rgb_path="miniature", zoom=2.0)
+        window.has_rgb = True
+        pool = Mock()
+        miniature = QPixmap(120, 80)
+        miniature.fill(Qt.GlobalColor.white)
+        thermal = QPixmap(60, 40)
+        thermal.fill(Qt.GlobalColor.gray)
+        full_image = QImage(2400, 1600, QImage.Format.Format_RGB888)
+        full_image.fill(Qt.GlobalColor.white)
+        try:
+            with patch.object(window, "_DroneIrWindow__pool", pool):
+                with patch.object(DualViewer, "_load_display_pixmap", side_effect=lambda path, **kwargs: miniature if path == "miniature" else thermal):
+                    with QSignalBlocker(window.comboBox_dual_rgb_resolution):
+                        window.comboBox_dual_rgb_resolution.setCurrentIndex(1)
+                    window._load_dual_preview("thermal")
+                    first_worker = pool.start.call_args.args[0]
+                    for index in (2, 3):
+                        with QSignalBlocker(window.comboBox_dual_rgb_resolution):
+                            window.comboBox_dual_rgb_resolution.setCurrentIndex(index)
+                        window._load_dual_preview("thermal", preserve_navigation=True)
+                    self.assertEqual(pool.start.call_count, 1)
+                    first_worker.signals.ready.emit(full_image)
+                    self.assertEqual(window.dual_viewer.scene1.sceneRect().width(), 120)
+                    first_worker.signals.finished.emit()
+                    self.assertEqual(pool.start.call_count, 2)
+                    last_worker = pool.start.call_args.args[0]
+                    self.assertEqual(last_worker.mode, "sobel")
+                    with patch("widgets.tt.full_rgb_crop_path", return_value="full_crop") as full_crop:
+                        with patch.object(DualViewer, "_load_display_image", return_value=full_image) as load_image:
+                            last_worker.run()
+                    full_crop.assert_called_once()
+                    load_image.assert_called_once_with("full_crop", max_dim=None, processing="sobel")
+                    self.assertEqual(window.dual_viewer.scene1.sceneRect().width(), 2400)
+                    self.assertIsNone(window._dual_rgb_worker)
+        finally:
+            window.close()
+
+    def test_processed_dual_rgb_modes_keep_native_pixels_above_preview_limit(self):
+        rgb = np.zeros((100, 2400, 3), dtype=np.uint8)
+        rgb[:, 1200:] = (20, 100, 220)
+        for mode in ("full", "grayscale", "sobel"):
+            with self.subTest(mode=mode):
+                received = []
+                worker = FullRGBPreviewWorker(SimpleNamespace(), mode)
+                worker.signals.ready.connect(received.append)
+                with patch("widgets.tt.full_rgb_crop_path", return_value="native_crop"):
+                    with patch("widgets.tt.cv_read_all_path", return_value=rgb):
+                        worker.run()
+                self.assertEqual(len(received), 1)
+                self.assertEqual(received[0].width(), 2400)
+                self.assertEqual(received[0].height(), 100)
 
     def test_compact_temperature_legend_is_new_default(self):
         image = SimpleNamespace(
