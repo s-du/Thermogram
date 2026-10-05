@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 import resources as res
 from tools import thermal_tools as tt
+from utils.annotations import item_scene_path, measurement_items
 from utils.ui import (
     AnnotationLabel,
     ImageGraphicsView,
@@ -1090,6 +1091,9 @@ class PhotoViewer(QGraphicsView):
     endDrawing_polyline_meas = pyqtSignal(QGraphicsPathItem, list)
     polylineHint = pyqtSignal(str)
     polylineCancelled = pyqtSignal()
+    toolHint = pyqtSignal(str)
+    toolCancelled = pyqtSignal()
+    annotationClicked = pyqtSignal(object)
 
     def __init__(self, parent):
         super(PhotoViewer, self).__init__(parent)
@@ -1165,6 +1169,13 @@ class PhotoViewer(QGraphicsView):
         self.magnifying_glass = None
         self.line_size = 3
         self._annotation_layout_pending = False
+        self._annotations = []
+        self._item_annotations = {}
+        self.selected_annotation = None
+        self.selection_items = []
+        self.temperature_markers_hidden = False
+        self._selection_press = None
+        self._point_press_valid = False
         self.horizontalScrollBar().valueChanged.connect(self.request_annotation_layout)
         self.verticalScrollBar().valueChanged.connect(self.request_annotation_layout)
 
@@ -1490,6 +1501,86 @@ class PhotoViewer(QGraphicsView):
         self._annotation_layout_pending = False
         layout_annotation_labels(self._scene, self.viewportTransform())
 
+    def register_annotations(self, annotations):
+        self._annotations = list(annotations)
+        self._item_annotations = {item: annotation for annotation in self._annotations
+                                  for group in measurement_items(annotation) for item in group if item is not None}
+        self.apply_annotation_visibility()
+
+    def apply_annotation_visibility(self):
+        for annotation in self._annotations:
+            geometry, temperatures = measurement_items(annotation)
+            visible = getattr(annotation, 'visible', True)
+            for item in geometry:
+                if item is not None:
+                    item.setVisible(visible)
+            for item in temperatures:
+                if item is not None:
+                    item.setVisible(visible and not self.temperature_markers_hidden)
+        self.set_selected_annotation(self.selected_annotation)
+        self.request_annotation_layout()
+
+    def set_selected_annotation(self, annotation):
+        for item in self.selection_items:
+            if item.scene() is self._scene:
+                self._scene.removeItem(item)
+        self.selection_items = []
+        self.selected_annotation = annotation if any(a is annotation for a in self._annotations) else None
+        if self.selected_annotation is None or not getattr(annotation, 'visible', True):
+            return
+        geometry, _ = measurement_items(annotation)
+        main = geometry[0]
+        # A separate halo never alters stored measurement colors or exported geometry.
+        for color, width, z in (('#ffffff', 7, 18), ('#00a6e8', 4, 19)):
+            if isinstance(main, QGraphicsEllipseItem):
+                halo = QGraphicsEllipseItem(-7, -7, 14, 14)
+                halo.setPos(main.pos())
+                halo.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            else:
+                halo = QGraphicsPathItem(item_scene_path(main))
+            pen = QPen(QColor(color), width)
+            pen.setCosmetic(True)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            halo.setPen(pen)
+            halo.setZValue(z)
+            halo.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self._scene.addItem(halo)
+            self.selection_items.append(halo)
+
+    def annotation_at(self, viewport_pos):
+        # Label/vertex clicks use Qt's device transform, including screen-sized text.
+        for item in self.items(viewport_pos):
+            annotation = self._item_annotations.get(item)
+            if annotation is not None and getattr(annotation, 'visible', True):
+                return annotation
+        device_point = QPointF(viewport_pos)
+        stroker = QPainterPathStroker()
+        stroker.setWidth(14)
+        rectangles = []
+        for annotation in reversed(self._annotations):
+            if not getattr(annotation, 'visible', True):
+                continue
+            geometry, _ = measurement_items(annotation)
+            for item in geometry:
+                if isinstance(item, QGraphicsTextItem):
+                    continue
+                path = item.deviceTransform(self.viewportTransform()).map(item.shape())
+                if path.boundingRect().adjusted(-7, -7, 7, 7).contains(device_point):
+                    if path.contains(device_point) or stroker.createStroke(path).contains(device_point):
+                        return annotation
+                if isinstance(item, QGraphicsRectItem) and path.boundingRect().contains(device_point):
+                    rectangles.append((path.boundingRect().width() * path.boundingRect().height(), annotation))
+        return min(rectangles, key=lambda pair: pair[0])[1] if rectangles else None
+
+    @property
+    def transient_annotation_items(self):
+        return (self.magnifying_glass, *self.selection_items)
+
+    def _polyline_hint(self, text):
+        self.polylineHint.emit(text)  # Keep the public polyline signal for existing consumers.
+        self.toolHint.emit(text)
+
     # IMAGE-RELATED
     def has_photo(self):
         return not self._empty
@@ -1582,13 +1673,24 @@ class PhotoViewer(QGraphicsView):
         self.line_meas = mode == 'line'
         self.polyline_meas = mode == 'polyline'
         self.painting = False
+        self._selection_press = None
+        self._point_press_valid = False
         self.right_mouse_pressed = self.middle_mouse_pressed = False
         if self.magnifying_glass is not None:
             self.magnifying_glass.hide()
         self.setDragMode(QGraphicsView.DragMode.NoDrag if mode else QGraphicsView.DragMode.ScrollHandDrag)
         self.setCursor(Qt.CursorShape.CrossCursor if mode else Qt.CursorShape.ArrowCursor)
+        hints = {
+            'rect': 'Rectangle: drag with the left button · Esc: cancel',
+            'point': 'Spot: left-click on the thermal image · Esc: cancel',
+            'line': 'Line: drag with the left button · Esc: cancel',
+            'polyline': 'Polyline: left-click to add vertices · Right-click to finish (2+ points) · Backspace: undo · Esc: cancel',
+            None: 'Waiting for tool selection',
+        }
         if self.polyline_meas:
-            self.polylineHint.emit('Polyline: left-click to add vertices · Right-click to finish (2+ points) · Backspace: undo · Esc: cancel')
+            self._polyline_hint(hints[mode])
+        else:
+            self.toolHint.emit(hints.get(mode, hints[None]))
 
     def _update_polyline_preview(self, hover=None):
         if self._polyline_item is None:
@@ -1628,29 +1730,29 @@ class PhotoViewer(QGraphicsView):
 
     def _finish_polyline(self):
         if len(self._polyline_points) < 2:
-            self.polylineHint.emit('Polyline needs at least two different vertices. Left-click to add more points.')
+            self._polyline_hint('Polyline needs at least two different vertices. Left-click to add more points.')
             return
         item, points = self._polyline_item, list(self._polyline_points)
         self._polyline_item = None  # The completed path now belongs to the annotation.
         self.cancel_polyline()
-        self.polyline_meas = False
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.set_measurement_mode(None)
         self.endDrawing_polyline_meas.emit(item, points)
 
     def keyPressEvent(self, event):
-        if self.polyline_meas:
-            if event.key() == Qt.Key.Key_Escape:
-                self.set_measurement_mode(None)
-                self.polylineHint.emit('Polyline cancelled')
+        if event.key() == Qt.Key.Key_Escape and any((self.rect_meas, self.point_meas, self.line_meas, self.polyline_meas)):
+            was_polyline = self.polyline_meas
+            self.set_measurement_mode(None)
+            if was_polyline:
                 self.polylineCancelled.emit()
-                event.accept()
-                return
+            self.toolCancelled.emit()
+            event.accept()
+            return
+        if self.polyline_meas:
             if event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
                 if self._polyline_points:
                     self._polyline_points.pop()
                     self._update_polyline_preview()
-                self.polylineHint.emit(f'Polyline: {len(self._polyline_points)} vertices · Right-click to finish · Backspace: undo · Esc: cancel')
+                self._polyline_hint(f'Polyline: {len(self._polyline_points)} vertices · Right-click to finish · Backspace: undo · Esc: cancel')
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -1695,10 +1797,14 @@ class PhotoViewer(QGraphicsView):
                     if not self._polyline_points or QLineF(self._polyline_points[-1], point).length() > 1e-4:
                         self._polyline_points.append(point)
                         self._update_polyline_preview()
-                        self.polylineHint.emit(f'Polyline: {len(self._polyline_points)} vertices · Right-click to finish · Backspace: undo · Esc: cancel')
+                        self._polyline_hint(f'Polyline: {len(self._polyline_points)} vertices · Right-click to finish · Backspace: undo · Esc: cancel')
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton:
+            point = self.mapToScene(event.pos())
+            if any((self.rect_meas, self.line_meas, self.point_meas)) and not self._photo.boundingRect().contains(point):
+                event.accept()
+                return
             if self.rect_meas:
                 self._current_rect_item = QGraphicsRectItem()
                 # self._current_rect_item.setFlag(QGraphicsItem.ItemIsSelectable)
@@ -1720,8 +1826,10 @@ class PhotoViewer(QGraphicsView):
 
             elif self.point_meas:
                 self.origin = self.mapToScene(event.pos())
+                self._point_press_valid = True
 
             else:
+                self._selection_press = QPoint(event.pos())
                 if self._photo.isUnderMouse():
                     self.photoClicked.emit(self.mapToScene(event.pos()).toPoint())
         elif event.button() == Qt.MouseButton.RightButton:
@@ -1777,6 +1885,12 @@ class PhotoViewer(QGraphicsView):
         super(PhotoViewer, self).mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and (
+                (self.rect_meas and self._current_rect_item is None) or
+                (self.line_meas and self._current_line_item is None)):
+            # A press outside the image does not silently deactivate the tool.
+            event.accept()
+            return
         if self.polyline_meas and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             if event.button() == Qt.MouseButton.RightButton and self._polyline_finish_pressed:
                 self._polyline_finish_pressed = False
@@ -1789,8 +1903,13 @@ class PhotoViewer(QGraphicsView):
             if self._current_rect_item is not None:
                 # emit signal (end of measure)
                 item, self._current_rect_item = self._current_rect_item, None
-                self.endDrawing_rect_meas.emit(item)
-                print('rectangle ROI added')
+                if item.rect().normalized().width() > 0 and item.rect().normalized().height() > 0:
+                    self.set_measurement_mode(None)
+                    self.endDrawing_rect_meas.emit(item)
+                else:
+                    self._scene.removeItem(item)
+                    self.set_measurement_mode(None)
+                    self.toolCancelled.emit()
             self._current_rect_item = None
             self.toggleDragMode()
 
@@ -1802,16 +1921,26 @@ class PhotoViewer(QGraphicsView):
 
                 # emit signal (end of measure)
                 item, self._current_line_item = self._current_line_item, None
-                self.endDrawing_line_meas.emit(item)
-                print('Line meas. added')
+                if item.line().length() > 0:
+                    self.set_measurement_mode(None)
+                    self.endDrawing_line_meas.emit(item)
+                else:
+                    self._scene.removeItem(item)
+                    self.set_measurement_mode(None)
+                    self.toolCancelled.emit()
 
             self.origin = QPoint()
             self._current_line_item = None
             self.toggleDragMode()
 
         elif self.point_meas and event.button() == Qt.MouseButton.LeftButton:
+            if not self._point_press_valid:
+                event.accept()
+                return
             # emit signal (end of measure)
-            self.endDrawing_point_meas.emit(self.origin)
+            point = QPointF(self.origin)
+            self.set_measurement_mode(None)
+            self.endDrawing_point_meas.emit(point)
 
             self._current_ellipse_item = None
             self.toggleDragMode()
@@ -1831,7 +1960,11 @@ class PhotoViewer(QGraphicsView):
         elif event.button() == Qt.MouseButton.MiddleButton:
             self.middle_mouse_pressed = False
 
+        selection_press, self._selection_press = self._selection_press, None
         super(PhotoViewer, self).mouseReleaseEvent(event)
+        if (event.button() == Qt.MouseButton.LeftButton and selection_press is not None
+                and (event.pos() - selection_press).manhattanLength() <= 5):
+            self.annotationClicked.emit(self.annotation_at(event.pos()))
 
     # MISC
     def toggleDragMode(self):
@@ -1858,9 +1991,15 @@ class PhotoViewer(QGraphicsView):
             self.request_annotation_layout()
 
     def clean_scene(self):
-        self.cancel_polyline()
+        self.set_selected_annotation(None)
+        self._annotations = []
+        self._item_annotations = {}
+        if any((self.rect_meas, self.point_meas, self.line_meas, self.polyline_meas)):
+            self.set_measurement_mode(None)
+            self.toolCancelled.emit()
+        else:
+            self.cancel_polyline()
         for item in self._scene.items():
-            print(type(item))
             # Keep the lens and its reusable image child together.
             if (isinstance(item, MagnifyingGlass) or
                     (self.magnifying_glass is not None and item.parentItem() is self.magnifying_glass)):

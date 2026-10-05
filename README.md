@@ -70,6 +70,26 @@ with a bounded cache, without reading thermal data or creating full-size RGB cro
 Use the size slider to adjust the grid, and **Views → Picture navigation** to restore
 the dock if it has been closed.
 
+### Analysis visibility and selection
+
+In **Analysis**, the visibility button beside the measurement color button toggles
+temperature callouts without hiding measurement outlines, spot locations, or
+numbered polyline vertices. Category checkboxes show/hide all their measurements;
+individual checkboxes control one measurement. A partly checked category contains
+both visible and hidden measurements. Visibility is retained per picture during
+the session, including after temperature/palette changes.
+
+Click a measurement in the thermal viewer (with the hand tool active) or select its
+row in the list to highlight it in blue. Click empty image space to clear selection.
+Panning does not change the selection. Annotated-view exports respect visibility
+but do not include the temporary selection highlight or magnifier.
+
+All drawing tools show instructions in the status area. **Esc** cancels the active
+tool; completion, cancellation, and image/tab navigation restore
+**Waiting for tool selection**. Switching tools updates the instructions.
+Dialog-based analysis tools also restore the idle state
+when closed.
+
 ### Polyline measurements
 
 Select **Polyline meas.** in the toolbar, then left-click the thermal image to add

@@ -1058,6 +1058,7 @@ class OrthoProcessedIm(ProcessedIm):
 class PointMeas:
     def __init__(self, qpoint):
         self.name = ''
+        self.visible = True
         self.qpoint = qpoint
         self.ellipse_item = None
         self.text_item = None
@@ -1085,6 +1086,7 @@ class PointMeas:
 class LineMeas:
     def __init__(self, item):
         self.name = ''
+        self.visible = True
         self.main_item = item
         self.spot_items = []
         self.text_items = []
@@ -1289,6 +1291,7 @@ class PolylineMeas(LineMeas):
 class RectMeas:
     def __init__(self, item):
         self.name = ''
+        self.visible = True
         self.main_item = item
         self.ellipse_items = []
         self.text_items = []
@@ -1433,27 +1436,22 @@ class RectMeas:
 
     def create_items(self, temp_unit='C'):
         initial_coords = self.get_coord_from_item(self.main_item)
+        self.ellipse_items.clear()
+        self.text_items.clear()
         top_left = initial_coords[0]
         x_t_l = top_left.x()
         y_t_l = top_left.y()
         # find location of minima
-        position_min = np.where(self.data_roi == self.tmin)
-        position_max = np.where(self.data_roi == self.tmax)
-        # Ensure that there are found positions
-        if position_min[0].size > 0 and position_min[1].size > 0:
-            # Take the first occurrence
-            xmin, ymin = position_min[1][0] + x_t_l, position_min[0][0] + y_t_l
-        else:
-            xmin, ymin = None, None  # or some default value
-
-        if position_max[0].size > 0 and position_max[1].size > 0:
-            # Take the first occurrence
-            xmax, ymax = position_max[1][0] + x_t_l, position_max[0][0] + y_t_l
-        else:
-            xmax, ymax = None, None  # or some default value
-
-        # print(f'Minimum position: {xmin, ymin}')
-        # print(f'Maximum position: {xmax, ymax}')
+        # Statistics may be float32 while an orthomosaic uses float64. Looking
+        # up extrema by exact equality can miss them and produce None coordinates.
+        data = np.asarray(self.data_roi)
+        finite = np.isfinite(data)
+        if not finite.any():
+            return
+        min_index = np.unravel_index(np.argmin(np.where(finite, data, np.inf)), data.shape)
+        max_index = np.unravel_index(np.argmax(np.where(finite, data, -np.inf)), data.shape)
+        xmin, ymin = min_index[1] + x_t_l, min_index[0] + y_t_l
+        xmax, ymax = max_index[1] + x_t_l, max_index[0] + y_t_l
 
         suffix = self._unit_suffix(temp_unit)
         temp_min = str(round(self._display_temp(self.tmin, temp_unit), 2)) + suffix
@@ -1463,7 +1461,6 @@ class RectMeas:
         self.create_labelled_point(xmax, ymax, temp_max)
 
     def create_labelled_point(self, x, y, string):
-        print(x, y)
         qpoint = QPointF(x, y)
         ellipse_item = annotation_marker(qpoint)
         text_item = AnnotationLabel(string, qpoint)

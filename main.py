@@ -30,6 +30,7 @@ import cv2
 import numpy as np
 from pathlib import Path
 from multiprocessing import freeze_support
+from functools import wraps
 from PIL import Image
 from matplotlib import cm as mpl_cm
 import matplotlib.colors as mpl_colors
@@ -47,6 +48,7 @@ from utils.logger import info, error, debug, warning
 from utils.exceptions import ThermogramError, FileOperationError
 from utils.ui import annotation_export_layout, apply_application_font
 from utils.picture_navigation import PictureNavigationWidget
+from utils.annotations import measurement_items
 
 
 _TIMING_ENABLED = str(os.environ.get("THERMOGRAM_TIMING", "")).strip().lower() in {"1", "true", "yes", "on"}
@@ -87,6 +89,10 @@ RECT_MEAS_NAME = config.RECT_MEAS_NAME
 POINT_MEAS_NAME = config.POINT_MEAS_NAME
 LINE_MEAS_NAME = config.LINE_MEAS_NAME
 POLYLINE_MEAS_NAME = config.POLYLINE_MEAS_NAME
+MEASUREMENT_FIELDS = {
+    RECT_MEAS_NAME: 'meas_rect_list', POINT_MEAS_NAME: 'meas_point_list',
+    LINE_MEAS_NAME: 'meas_line_list', POLYLINE_MEAS_NAME: 'meas_polyline_list',
+}
 
 VIEWS = config.VIEWS
 LEGEND = config.LEGEND
@@ -125,6 +131,21 @@ def add_icon(img_source, pushButton_object):
     Function to add an icon to a pushButton
     """
     pushButton_object.setIcon(QIcon(img_source))
+
+
+def analysis_tool_status(label):
+    """Close an active drawing tool and restore idle instructions after a dialog."""
+    def decorate(function):
+        @wraps(function)
+        def run(window, *args, **kwargs):
+            window.hand_pan()
+            window.update_progress(text=f'{label}: tool open')
+            try:
+                return function(window, *args, **kwargs)
+            finally:
+                window.hand_pan()
+        return run
+    return decorate
 
 
 # CLASSES
@@ -326,6 +347,15 @@ class DroneIrWindow(QMainWindow):
             self.pushButton_delete_polylines.setToolTip('Delete all polyline measurements')
             self.pushButton_delete_polylines.setEnabled(False)
             self.horizontalLayout_16.addWidget(self.pushButton_delete_polylines)
+            self.pushButton_hide_markers = QPushButton(self)
+            self.pushButton_hide_markers.setObjectName('pushButton_hide_markers')
+            self.pushButton_hide_markers.setFixedSize(32, 32)
+            self.pushButton_hide_markers.setIconSize(QSize(22, 22))
+            self.pushButton_hide_markers.setCheckable(True)
+            self.pushButton_hide_markers.setToolTip('Hide all temperature markers (keep measurement shapes and polyline vertices)')
+            self.pushButton_hide_markers.setAccessibleName('Hide all temperature markers')
+            self.pushButton_hide_markers.setEnabled(False)
+            self.horizontalLayout_16.insertWidget(1, self.pushButton_hide_markers)
 
             # Set up photo viewers
             self.viewer = wid.PhotoViewer(self)
@@ -682,17 +712,17 @@ class DroneIrWindow(QMainWindow):
         """
         try:
             # Create model (for the tree structure)
-            self.model = QStandardItemModel()
-            self.treeView.setModel(self.model)
-            self.treeView.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            self.treeView.customContextMenuRequested.connect(self.onContextMenu)
-
-            # Add measurement and annotations categories to tree view
-            add_item_in_tree(self.model, RECT_MEAS_NAME)
-            add_item_in_tree(self.model, POINT_MEAS_NAME)
-            add_item_in_tree(self.model, LINE_MEAS_NAME)
-            add_item_in_tree(self.model, POLYLINE_MEAS_NAME)
-            self.model.setHeaderData(0, Qt.Orientation.Horizontal, 'Added Data')
+            if not hasattr(self, 'model'):
+                self.model = QStandardItemModel(self)
+                self.treeView.setModel(self.model)
+                self.treeView.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                self.treeView.customContextMenuRequested.connect(self.onContextMenu)
+                self.model.itemChanged.connect(self._measurement_visibility_changed)
+                self.treeView.selectionModel().currentChanged.connect(self._measurement_selection_changed)
+                self.treeView.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+                self.treeView.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+                self._syncing_annotation_selection = False
+            self._rebuild_measurement_tree()
         except Exception as e:
             error(f"Failed to initialize tree view: {str(e)}")
             raise ThermogramError("Failed to initialize tree view") from e
@@ -744,8 +774,9 @@ class DroneIrWindow(QMainWindow):
             self.viewer.endDrawing_point_meas.connect(self.add_point_meas)
             self.viewer.endDrawing_line_meas.connect(self.add_line_meas)
             self.viewer.endDrawing_polyline_meas.connect(self.add_polyline_meas)
-            self.viewer.polylineHint.connect(lambda text: self.update_progress(text=text))
-            self.viewer.polylineCancelled.connect(self.hand_pan)
+            self.viewer.toolHint.connect(lambda text: self.update_progress(text=text))
+            self.viewer.toolCancelled.connect(self.hand_pan)
+            self.viewer.annotationClicked.connect(self.select_annotation)
 
             # PushButtons
             self.pushButton_left.clicked.connect(lambda: self.update_img_to_preview('minus'))
@@ -753,6 +784,7 @@ class DroneIrWindow(QMainWindow):
             self.pushButton_estimate.clicked.connect(self.estimate_temp)
             self.pushButton_adjust_refl_temp.clicked.connect(self.adjust_refl_temp_from_previous)
             self.pushButton_meas_color.clicked.connect(self.change_meas_color)
+            self.pushButton_hide_markers.toggled.connect(self.hide_temperature_markers)
             self.pushButton_match.clicked.connect(self.image_matching)
             self.pushButton_edge_options.clicked.connect(self.edge_options)
             self.pushButton_delete_points.clicked.connect(lambda: self.remove_annotations('point'))
@@ -1340,7 +1372,7 @@ class DroneIrWindow(QMainWindow):
         self._refresh_navigation_annotations()
 
         rect_cat = self.model.findItems(RECT_MEAS_NAME)
-        add_item_in_tree(rect_cat[0], desc)
+        self._append_measurement_to_tree(rect_cat[0], new_rect_annot)
         self.treeView.expandAll()
 
         # bring data 3d figure
@@ -1380,7 +1412,7 @@ class DroneIrWindow(QMainWindow):
         self._refresh_navigation_annotations()
 
         line_cat = self.model.findItems(LINE_MEAS_NAME)
-        add_item_in_tree(line_cat[0], desc)
+        self._append_measurement_to_tree(line_cat[0], new_line_annot)
 
         # bring data figure
         dialog = dia.MeasLineDialog(new_line_annot.data_roi, temp_unit=self.temp_unit)
@@ -1410,10 +1442,9 @@ class DroneIrWindow(QMainWindow):
                 self.viewer.add_item_from_annot(item)
         self._refresh_navigation_annotations()
         category = self.model.findItems(POLYLINE_MEAS_NAME)[0]
-        add_item_in_tree(category, annotation.name)
+        self._append_measurement_to_tree(category, annotation)
         self.treeView.expandAll()
         self.hand_pan()
-        self.update_progress(text=f'Polyline saved: {len(vertices)} vertices · {annotation.total_length:.1f} IR pixels')
         self._show_polyline_measurement(annotation)
 
     def _show_polyline_measurement(self, annotation):
@@ -1445,7 +1476,7 @@ class DroneIrWindow(QMainWindow):
         self._refresh_navigation_annotations()
 
         point_cat = self.model.findItems(POINT_MEAS_NAME)
-        add_item_in_tree(point_cat[0], desc)
+        self._append_measurement_to_tree(point_cat[0], new_pt_annot)
         self.hand_pan()
 
     # measurements methods
@@ -1493,55 +1524,120 @@ class DroneIrWindow(QMainWindow):
         self.retrace_items()
 
     def retrace_items(self):
+        selected = self.viewer.selected_annotation
         self.viewer.clean_scene()
         self._refresh_navigation_annotations()
+        self._rebuild_measurement_tree()
+        annotations = self._current_annotations()
+        for annotation in annotations:
+            for group in measurement_items(annotation):
+                for item in group:
+                    if item is not None:
+                        self.viewer.add_item_from_annot(item)
+        self.viewer.register_annotations(annotations)
+        self.select_annotation(selected)
 
-        # Tree operations
-        self.model = QStandardItemModel()
-        self.treeView.setModel(self.model)
+    def _current_annotations(self):
+        return [annotation for field in MEASUREMENT_FIELDS.values()
+                for annotation in getattr(self.work_image, field, [])]
 
-        add_item_in_tree(self.model, RECT_MEAS_NAME)
-        add_item_in_tree(self.model, POINT_MEAS_NAME)
-        add_item_in_tree(self.model, LINE_MEAS_NAME)
-        add_item_in_tree(self.model, POLYLINE_MEAS_NAME)
+    def _category_preferences(self):
+        if self.work_image is None:
+            return {}
+        if not hasattr(self.work_image, 'measurement_category_visibility'):
+            self.work_image.measurement_category_visibility = {}
+        return self.work_image.measurement_category_visibility
 
-        self.model.setHeaderData(0, Qt.Orientation.Horizontal, 'Meas. Data')
+    def _rebuild_measurement_tree(self):
+        self._syncing_annotation_selection = True
+        try:
+            with QSignalBlocker(self.model):
+                self.model.clear()
+                self._annotation_tree_items = {}
+                self.model.setHorizontalHeaderLabels(['Measurement data'])
+                for category_name, field in MEASUREMENT_FIELDS.items():
+                    category = QStandardItem(category_name)
+                    category.setEditable(False)
+                    category.setCheckable(True)
+                    category.setToolTip('Show/hide all measurements in this category')
+                    category.setCheckState(Qt.CheckState.Checked if self._category_preferences().get(category_name, True)
+                                           else Qt.CheckState.Unchecked)
+                    self.model.appendRow(category)
+                    for annotation in getattr(self.work_image, field, []):
+                        self._add_measurement_tree_item(category, annotation)
+                    self._update_category_check_state(category)
+            self.treeView.expandAll()
+        finally:
+            self._syncing_annotation_selection = False
 
-        point_cat = self.model.findItems(POINT_MEAS_NAME)
-        rect_cat = self.model.findItems(RECT_MEAS_NAME)
-        line_cat = self.model.findItems(LINE_MEAS_NAME)
-        polyline_cat = self.model.findItems(POLYLINE_MEAS_NAME)
+    def _add_measurement_tree_item(self, category, annotation):
+        item = QStandardItem(annotation.name)
+        item.annotation = annotation
+        item.setEditable(False)
+        item.setCheckable(True)
+        item.setCheckState(Qt.CheckState.Checked if getattr(annotation, 'visible', True) else Qt.CheckState.Unchecked)
+        item.setToolTip('Check to show; select to highlight; right-click for details or deletion')
+        category.appendRow(item)
+        self._annotation_tree_items[id(annotation)] = item
 
-        for i, point in enumerate(self.work_image.meas_point_list):
-            desc = point.name
-            add_item_in_tree(point_cat[0], desc)
+    def _append_measurement_to_tree(self, category, annotation):
+        # New measurements respect a category that has explicitly been hidden.
+        annotation.visible = category.checkState() != Qt.CheckState.Unchecked
+        with QSignalBlocker(self.model):
+            self._add_measurement_tree_item(category, annotation)
+            self._update_category_check_state(category)
+        self.viewer.register_annotations(self._current_annotations())
+        self.treeView.expandAll()
 
-            self.viewer.add_item_from_annot(point.ellipse_item)
-            self.viewer.add_item_from_annot(point.text_item)
+    def _update_category_check_state(self, category):
+        states = [category.child(row).checkState() for row in range(category.rowCount())]
+        if states:
+            category.setCheckState(states[0] if all(state == states[0] for state in states)
+                                   else Qt.CheckState.PartiallyChecked)
 
-        for i, rect in enumerate(self.work_image.meas_rect_list):
-            desc = rect.name
-            add_item_in_tree(rect_cat[0], desc)
+    def _measurement_visibility_changed(self, item):
+        if not item.isCheckable():
+            return
+        with QSignalBlocker(self.model):
+            if item.parent() is None:
+                visible = item.checkState() != Qt.CheckState.Unchecked
+                self._category_preferences()[item.text()] = visible
+                for row in range(item.rowCount()):
+                    child = item.child(row)
+                    child.annotation.visible = visible
+                    child.setCheckState(Qt.CheckState.Checked if visible else Qt.CheckState.Unchecked)
+            else:
+                item.annotation.visible = item.checkState() == Qt.CheckState.Checked
+                self._update_category_check_state(item.parent())
+                if item.parent().checkState() != Qt.CheckState.PartiallyChecked:
+                    self._category_preferences()[item.parent().text()] = item.parent().checkState() == Qt.CheckState.Checked
+        self.viewer.apply_annotation_visibility()
 
-            self.viewer.add_item_from_annot(rect.main_item)
-            for item in rect.ellipse_items:
-                self.viewer.add_item_from_annot(item)
-            for item in rect.text_items:
-                self.viewer.add_item_from_annot(item)
+    def _measurement_selection_changed(self, current, previous):
+        if self._syncing_annotation_selection:
+            return
+        item = self.model.itemFromIndex(current)
+        self.viewer.set_selected_annotation(getattr(item, 'annotation', None))
 
-        for i, line in enumerate(self.work_image.meas_line_list):
-            desc = line.name
-            add_item_in_tree(line_cat[0], desc)
+    def select_annotation(self, annotation):
+        self._syncing_annotation_selection = True
+        try:
+            item = self._annotation_tree_items.get(id(annotation)) if annotation is not None else None
+            selection = self.treeView.selectionModel()
+            if item is not None:
+                selection.setCurrentIndex(item.index(), QItemSelectionModel.SelectionFlag.ClearAndSelect)
+                self.treeView.scrollTo(item.index())
+            else:
+                selection.clear()
+            self.viewer.set_selected_annotation(annotation if item is not None else None)
+        finally:
+            self._syncing_annotation_selection = False
 
-            for item in line.spot_items + line.text_items:
-                self.viewer.add_item_from_annot(item)
-
-            self.viewer.add_item_from_annot(line.main_item)
-
-        for polyline in getattr(self.work_image, 'meas_polyline_list', []):
-            add_item_in_tree(polyline_cat[0], polyline.name)
-            for item in [polyline.main_item, *polyline.spot_items, *polyline.text_items]:
-                self.viewer.add_item_from_annot(item)
+    def hide_temperature_markers(self, hidden):
+        self.viewer.temperature_markers_hidden = hidden
+        self.viewer.apply_annotation_visibility()
+        self.pushButton_hide_markers.setToolTip('Show all temperature markers' if hidden else
+                                               'Hide all temperature markers (keep measurement shapes and polyline vertices)')
 
     def refresh_measurements_from_raw_data(self):
         """Recompute all measurement values/items from current raw thermal data."""
@@ -2433,6 +2529,7 @@ class DroneIrWindow(QMainWindow):
         self.pushButton_delete_points.setEnabled(True)
         self.pushButton_delete_lines.setEnabled(True)
         self.pushButton_delete_polylines.setEnabled(True)
+        self.pushButton_hide_markers.setEnabled(True)
 
         # Enable action
         self.actionHand_selector.setEnabled(True)
@@ -2781,7 +2878,7 @@ class DroneIrWindow(QMainWindow):
             if include_measurements:
                 with annotation_export_layout(self.viewer._scene,
                                               QTransform.fromTranslate(-scene_rect.x(), -scene_rect.y()),
-                                              transient_items=(self.viewer.magnifying_glass,)):
+                                              transient_items=self.viewer.transient_annotation_items):
                     self.viewer._scene.render(painter, QRectF(0, 0, content_width, content_height), scene_rect)
             else:
                 if photo_pixmap is not None and not photo_pixmap.isNull():
@@ -2986,6 +3083,8 @@ class DroneIrWindow(QMainWindow):
         self.pushButton_delete_points.setEnabled(False)
         self.pushButton_delete_lines.setEnabled(False)
         self.pushButton_delete_polylines.setEnabled(False)
+        self.pushButton_hide_markers.setChecked(False)
+        self.pushButton_hide_markers.setEnabled(False)
         self.pushButton_right.setEnabled(False)
         self.pushButton_left.setEnabled(False)
         self.pushButton_match.setEnabled(False)
@@ -3161,6 +3260,7 @@ class DroneIrWindow(QMainWindow):
         # rapidly; there is never one full-resolution job per dataset image.
         self._start_dual_rgb_preview()
 
+    @analysis_tool_status('Custom overlay')
     def compose_pic(self):
         self.work_image.nb_custom_imgs += 1
         _, img_name = os.path.split(self.work_image.path)
@@ -3194,6 +3294,7 @@ class DroneIrWindow(QMainWindow):
         else:
             self.work_image.nb_custom_imgs -= 1
 
+    @analysis_tool_status('Create edge mix')
     def create_edge_mix(self):
         """Create and save a visual fusion without changing dataset processing."""
         if self.work_image is None or not self.has_rgb:
@@ -3293,12 +3394,14 @@ class DroneIrWindow(QMainWindow):
             'compact',
         )
 
+    @analysis_tool_status('3D temperature')
     def show_viz_threed(self):
         from tools import thermal_3d_refactored as t3d
         t3d.run_viz_app(self.work_image.raw_data_undis, self.work_image.colormap,
                         self.work_image.user_lim_col_high, self.work_image.user_lim_col_low, self.work_image.n_colors,
                         self.work_image.tmin_shown, self.work_image.tmax_shown)
 
+    @analysis_tool_status('Minima/maxima detection')
     def find_maxima(self):
         dialog = dia.HotSpotDialog(self.dest_path_post, self.work_image.raw_data_undis)
         dialog.spot_exported.connect(self.receive_spot_measurements)
@@ -3699,6 +3802,7 @@ class DroneIrWindow(QMainWindow):
             self.toggle_thermal_actions(enable=True)
 
     # AI METHODS __________________________________________________________________________
+    @analysis_tool_status('Object detection')
     def detect_object(self):
         if self.work_image:
             dialog = dia.DetectionDialog(tt.full_rgb_crop_path(self.work_image), self)
@@ -3788,8 +3892,10 @@ class DroneIrWindow(QMainWindow):
 
         return json_object
 
-    def update_progress(self, nb=None, text=''):
-        self.label_status.setText(text)
+    def update_progress(self, nb=None, text=None):
+        # Numeric worker progress must not erase the active tool's instructions.
+        if text is not None:
+            self.label_status.setText(text)
         if nb is not None:
             self.progressBar.setProperty("value", nb)
 
@@ -3829,6 +3935,7 @@ class DroneIrWindow(QMainWindow):
         add_icon(res.find('img/svg_icons/hist.svg'), self.pushButton_optimhisto)
 
         add_icon(res.find('img/svg_icons/color_meas.svg'), self.pushButton_meas_color)
+        add_icon(res.find('img/svg_icons/visibility.svg'), self.pushButton_hide_markers)
         add_icon(res.find('img/svg_icons/delete_point.svg'), self.pushButton_delete_points)
         add_icon(res.find('img/svg_icons/delete_line.svg'), self.pushButton_delete_lines)
         add_icon(res.find('img/svg_icons/delete_rectangle.svg'), self.pushButton_delete_area)
