@@ -14,11 +14,15 @@ import numpy as np
 import resources as res
 from tools import thermal_tools as tt
 from utils.ui import (
+    AnnotationLabel,
     ImageGraphicsView,
+    MAGNIFIER_Z,
     annotation_font,
     configure_annotation_item,
     configure_graphics_view,
     make_cosmetic_pen,
+    layout_annotation_labels,
+    screen_scaled_point_size,
 )
 
 SCRIPT_DIRECTORY = os.path.dirname(os.path.abspath(__file__))
@@ -977,18 +981,20 @@ class CircularPixmapItem(QGraphicsRectItem):
         self.update()
 
     def paint(self, painter, option, widget=None):
+        painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         # Clip circle
         path = QPainterPath()
         path.addEllipse(self.rect())
         painter.setClipPath(path)
+        painter.fillRect(self.rect(), QColor('#151a20'))
 
         # Draw the image
         targetRect = self.rect().toRect()
         painter.drawPixmap(targetRect, self.pixmap, self.pixmap.rect())
 
-        painter.setClipping(False)
+        painter.restore()
 
 
         # Draw temperature text in box *below* center
@@ -1008,10 +1014,7 @@ class CircularPixmapItem(QGraphicsRectItem):
             painter.save()
             text = f"{self.display_temp(self.center_temperature):.1f}{self.temp_unit_suffix()}"
 
-            font = painter.font()
-            font.setBold(True)
-            font.setPointSize(10)
-            painter.setFont(font)
+            painter.setFont(annotation_font(bold=True))
 
             metrics = painter.fontMetrics()
             text_width = metrics.horizontalAdvance(text)
@@ -1049,10 +1052,14 @@ class MagnifyingGlass(QGraphicsEllipseItem):
         self.pen.setWidth(border_width)
         self.pen.setColor(QColor(255, 255, 255, 200))
 
+        self.pen.setCosmetic(True)
         self.setPen(self.pen)
-        self.pixmap_item = QGraphicsPixmapItem(self)
-        self.pixmap_item.setPos(-self._size / 2, -self._size / 2)
-        self.setZValue(1)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.pixmap_item = CircularPixmapItem(QPixmap(), self._size, self)
+        self.pixmap_item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemStacksBehindParent, True)
+        self.pixmap_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.setZValue(MAGNIFIER_Z)
 
         self.setCursor(Qt.CursorShape.BlankCursor)
 
@@ -1064,17 +1071,14 @@ class MagnifyingGlass(QGraphicsEllipseItem):
 
         # Update the ellipse size
         self.setRect(-self._size / 2, -self._size / 2, self._size, self._size)
+        self.pixmap_item.size = new_size
+        self.pixmap_item.setRect(-new_size / 2, -new_size / 2, new_size, new_size)
 
     def set_pixmap(self, pixmap):
-        if hasattr(self, 'pixmap_item'):
-            self.pixmap_item.setParentItem(None)
-            del self.pixmap_item
-
-        self.pixmap_item = CircularPixmapItem(
-            pixmap, self._size, self, center_temperature=self.center_temperature,
-            temp_unit=self.temp_unit
-        )
-        self.pixmap_item.setPos(0, 0)
+        # Reuse the child: detaching/recreating it leaves orphan pixmaps in the scene.
+        self.pixmap_item.pixmap = pixmap
+        self.pixmap_item.temp_unit = self.temp_unit
+        self.pixmap_item.set_center_temperature(self.center_temperature)
 
 
 class PhotoViewer(QGraphicsView):
@@ -1083,6 +1087,9 @@ class PhotoViewer(QGraphicsView):
     endDrawing_rect_meas = pyqtSignal(QGraphicsRectItem)
     endDrawing_point_meas = pyqtSignal(QPointF)
     endDrawing_line_meas = pyqtSignal(QGraphicsLineItem)
+    endDrawing_polyline_meas = pyqtSignal(QGraphicsPathItem, list)
+    polylineHint = pyqtSignal(str)
+    polylineCancelled = pyqtSignal()
 
     def __init__(self, parent):
         super(PhotoViewer, self).__init__(parent)
@@ -1102,6 +1109,12 @@ class PhotoViewer(QGraphicsView):
         self.rect_meas = False
         self.point_meas = False
         self.line_meas = False
+        self.polyline_meas = False
+        self._polyline_points = []
+        self._polyline_item = None
+        self._polyline_hover_item = None
+        self._polyline_markers = []
+        self._polyline_finish_pressed = False
         self.painting = False
         self.setMouseTracking(True)
         self.origin = QPoint()
@@ -1147,10 +1160,13 @@ class PhotoViewer(QGraphicsView):
         self.temp_unit = 'C'  # 'C' or 'F', set by main window
 
         # initialize magnifying glass
-        self.magnifying_glass_size = 600  # Adjust this value to change the size
+        self.magnifying_glass_size = 24 * screen_scaled_point_size(self.screen())
         self.magnifying_factor = 4
         self.magnifying_glass = None
-        self.line_size = 4
+        self.line_size = 3
+        self._annotation_layout_pending = False
+        self.horizontalScrollBar().valueChanged.connect(self.request_annotation_layout)
+        self.verticalScrollBar().valueChanged.connect(self.request_annotation_layout)
 
 
     # TEMPERATURE UNIT HELPERS
@@ -1213,6 +1229,7 @@ class PhotoViewer(QGraphicsView):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._positionLegendLabel()
+        self.request_annotation_layout()
 
     def setupFusionLegendLabel(self, legend_params: dict):
         """Legend with full original span and fusion infill logic (main-style look)."""
@@ -1454,12 +1471,24 @@ class PhotoViewer(QGraphicsView):
                 item.setPen(self.pen_meas)
             configure_annotation_item(item)
             self._scene.addItem(item)
+        self.request_annotation_layout()
 
     def add_item_from_annot(self, item):
         if not isinstance(item, QGraphicsTextItem):
             item.setPen(self.pen_meas)
         configure_annotation_item(item)
         self._scene.addItem(item)
+        self.request_annotation_layout()
+
+    def request_annotation_layout(self, *_):
+        if getattr(self, '_annotation_layout_pending', False):
+            return
+        self._annotation_layout_pending = True
+        QTimer.singleShot(0, self.layout_annotations)
+
+    def layout_annotations(self):
+        self._annotation_layout_pending = False
+        layout_annotation_labels(self._scene, self.viewportTransform())
 
     # IMAGE-RELATED
     def has_photo(self):
@@ -1469,26 +1498,28 @@ class PhotoViewer(QGraphicsView):
         # self._zoom = 0
         if pixmap and not pixmap.isNull():
             self._empty = False
-            self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+            self.toggleDragMode()
             self._photo.setPixmap(pixmap)
             self.scene_image = pixmap.toImage()
 
-            # adapt magnifier border
-            self._scene.removeItem(self.magnifying_glass)
-            self.magnifying_glass_size = int(self.scene_image.width() / 3)
-            self.line_size = int(self.scene_image.width() / 300)
-            self.magnifying_glass = MagnifyingGlass(self.magnifying_glass_size, border_width=self.line_size * 3)
+            if self.magnifying_glass is None:
+                self.magnifying_glass = MagnifyingGlass(self.magnifying_glass_size, border_width=self.line_size)
+                self._scene.addItem(self.magnifying_glass)
             self.magnifying_glass.temp_unit = self.temp_unit
-            self._scene.addItem(self.magnifying_glass)
+            self.magnifying_glass.center_temperature = None
             # Temporarily hide the magnifying glass to avoid rendering it
             self.magnifying_glass.hide()
             if self._zoom == 0:
                 QTimer.singleShot(0, self.fitInView)
+            self.request_annotation_layout()
 
         else:
             self._empty = True
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
             self._photo.setPixmap(QPixmap())
+            if self.magnifying_glass is not None:
+                self.magnifying_glass.hide()
+            self.right_mouse_pressed = False
         # self.fitInView()
 
     def get_current_image(self):
@@ -1496,60 +1527,147 @@ class PhotoViewer(QGraphicsView):
 
     # MAGNIFIER-RELATED
     def update_magnifier_wheel(self, event):
-        scene_pos = self.mapToScene(event.position().toPoint())
+        self.update_magnifier(event.position().toPoint())
 
-        # Adjust these values for desired magnification
-        magnify_factor = self.magnifying_factor
-
-        # Calculate the dimensions of the sub-pixmap to grab
-        grab_width = int(self.magnifying_glass_size // magnify_factor)
-        grab_height = int(self.magnifying_glass_size // magnify_factor)
-
-        # Calculate the top-left corner of the sub-pixmap to grab, such that the cursor is centered
-        grab_x = int(scene_pos.x() - grab_width / 2)
-        grab_y = int(scene_pos.y() - grab_height / 2)
-
-        # Extract the portion of the rendered scene around the cursor
+    def update_magnifier(self, viewport_pos):
+        if not self.has_photo() or self.magnifying_glass is None:
+            return
+        scene_pos = self.mapToScene(viewport_pos)
+        scale = self.transform()
+        sx = max(1e-8, np.hypot(scale.m11(), scale.m12()))
+        sy = max(1e-8, np.hypot(scale.m21(), scale.m22()))
+        size = int(round(self.magnifying_glass_size))
+        grab_width = min(self.scene_image.width(), max(1, round(size / (sx * self.magnifying_factor))))
+        grab_height = min(self.scene_image.height(), max(1, round(size / (sy * self.magnifying_factor))))
+        grab_x, grab_y = round(scene_pos.x() - grab_width / 2), round(scene_pos.y() - grab_height / 2)
         sub_image = self.scene_image.copy(grab_x, grab_y, grab_width, grab_height)
-
-        # Convert QImage to QPixmap and scale it to achieve magnification
-        magnified_pixmap = QPixmap.fromImage(sub_image).scaled(
-            int(self.magnifying_glass_size),
-            int(self.magnifying_glass_size),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation
-        )
-
-        # Update the magnifying glass
+        magnified = QPixmap.fromImage(sub_image).scaled(size, size, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                                       Qt.TransformationMode.SmoothTransformation)
+        temperature = None
+        if isinstance(self.thermal_array, np.ndarray) and self.thermal_array.ndim == 2 and self.thermal_array.size:
+            arr_h, arr_w = self.thermal_array.shape
+            if 0 <= scene_pos.x() < self.scene_image.width() and 0 <= scene_pos.y() < self.scene_image.height():
+                x = int(scene_pos.x() * arr_w / self.scene_image.width())
+                y = int(scene_pos.y() * arr_h / self.scene_image.height())
+                value = self.thermal_array[y, x]
+                if np.isfinite(value):
+                    temperature = float(value)
+        self.magnifying_glass.center_temperature = temperature
+        self.magnifying_glass.temp_unit = self.temp_unit
         self.magnifying_glass.setPos(scene_pos)
-        self.magnifying_glass.update_size(self.magnifying_glass_size)
-        self.magnifying_glass.set_pixmap(magnified_pixmap)
+        self.magnifying_glass.update_size(size)
+        self.magnifying_glass.set_pixmap(magnified)
+        self.magnifying_glass.show()
 
     # MOUSE EVENTS
+    def cancel_polyline(self):
+        for item in [self._polyline_item, self._polyline_hover_item, *self._polyline_markers]:
+            if item is not None and item.scene() is self._scene:
+                self._scene.removeItem(item)
+        self._polyline_points = []
+        self._polyline_markers = []
+        self._polyline_item = self._polyline_hover_item = None
+        self._polyline_finish_pressed = False
+
+    def set_measurement_mode(self, mode=None):
+        """Select a single drawing tool and discard any unfinished geometry."""
+        self.cancel_polyline()
+        for attribute in ('_current_rect_item', '_current_line_item', '_current_path_item'):
+            item = getattr(self, attribute, None)
+            if item is not None and item.scene() is self._scene:
+                self._scene.removeItem(item)
+            setattr(self, attribute, None)
+        self.rect_meas = mode == 'rect'
+        self.point_meas = mode == 'point'
+        self.line_meas = mode == 'line'
+        self.polyline_meas = mode == 'polyline'
+        self.painting = False
+        self.right_mouse_pressed = self.middle_mouse_pressed = False
+        if self.magnifying_glass is not None:
+            self.magnifying_glass.hide()
+        self.setDragMode(QGraphicsView.DragMode.NoDrag if mode else QGraphicsView.DragMode.ScrollHandDrag)
+        self.setCursor(Qt.CursorShape.CrossCursor if mode else Qt.CursorShape.ArrowCursor)
+        if self.polyline_meas:
+            self.polylineHint.emit('Polyline: left-click to add vertices · Right-click to finish (2+ points) · Backspace: undo · Esc: cancel')
+
+    def _update_polyline_preview(self, hover=None):
+        if self._polyline_item is None:
+            self._polyline_item = QGraphicsPathItem()
+            self._polyline_item.setPen(self.pen_meas)
+            self._scene.addItem(self._polyline_item)
+            self._polyline_hover_item = QGraphicsLineItem()
+            pen = QPen(self.pen_meas)
+            pen.setStyle(Qt.PenStyle.DashLine)
+            self._polyline_hover_item.setPen(pen)
+            self._scene.addItem(self._polyline_hover_item)
+        path = QPainterPath()
+        if self._polyline_points:
+            path.moveTo(self._polyline_points[0])
+            for point in self._polyline_points[1:]:
+                path.lineTo(point)
+        self._polyline_item.setPath(path)
+        for item in self._polyline_markers:
+            self._scene.removeItem(item)
+        self._polyline_markers = []
+        for number, point in enumerate(self._polyline_points, 1):
+            circle = QGraphicsEllipseItem(-4, -4, 8, 8)
+            circle.setPos(point)
+            circle.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            circle.setPen(self.pen_meas)
+            circle.setBrush(QColor('white'))
+            label = AnnotationLabel(f'P{number}', point, vertex=True)
+            for item in (circle, label):
+                self._scene.addItem(item)
+                self._polyline_markers.append(item)
+        if hover is not None and self._polyline_points:
+            self._polyline_hover_item.setLine(QLineF(self._polyline_points[-1], hover))
+            self._polyline_hover_item.show()
+        else:
+            self._polyline_hover_item.hide()
+        self.request_annotation_layout()
+
+    def _finish_polyline(self):
+        if len(self._polyline_points) < 2:
+            self.polylineHint.emit('Polyline needs at least two different vertices. Left-click to add more points.')
+            return
+        item, points = self._polyline_item, list(self._polyline_points)
+        self._polyline_item = None  # The completed path now belongs to the annotation.
+        self.cancel_polyline()
+        self.polyline_meas = False
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.endDrawing_polyline_meas.emit(item, points)
+
+    def keyPressEvent(self, event):
+        if self.polyline_meas:
+            if event.key() == Qt.Key.Key_Escape:
+                self.set_measurement_mode(None)
+                self.polylineHint.emit('Polyline cancelled')
+                self.polylineCancelled.emit()
+                event.accept()
+                return
+            if event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+                if self._polyline_points:
+                    self._polyline_points.pop()
+                    self._update_polyline_preview()
+                self.polylineHint.emit(f'Polyline: {len(self._polyline_points)} vertices · Right-click to finish · Backspace: undo · Esc: cancel')
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def wheelEvent(self, event):
+        if event.angleDelta().y() == 0:
+            event.ignore()
+            return
         if self.right_mouse_pressed:
+            factor = 1.25 if event.angleDelta().y() > 0 else .8
             if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-                if event.angleDelta().y() > 0:
-                    factor = 1.25
-                    self.magnifying_glass_size *= factor
-                    self.update_magnifier_wheel(event)
-
-                else:
-                    factor = 0.8
-                    self.magnifying_glass_size *= factor
-                    self.update_magnifier_wheel(event)
-
+                self.magnifying_glass_size = max(160, min(600, self.magnifying_glass_size * factor))
+                self.update_magnifier_wheel(event)
             elif event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                if event.angleDelta().y() > 0:
-                    factor = 1.25
-                    self.magnifying_factor *= factor
-                    self.update_magnifier_wheel(event)
-
-                else:
-                    factor = 0.8
-                    self.magnifying_factor *= factor
-                    self.update_magnifier_wheel(event)
-
+                self.magnifying_factor = max(1, min(64, self.magnifying_factor * factor))
+                self.update_magnifier_wheel(event)
+            event.accept()
         elif self.has_photo():
             if event.angleDelta().y() > 0:
                 factor = 1.25
@@ -1563,8 +1681,23 @@ class PhotoViewer(QGraphicsView):
                 self.fitInView()
             else:
                 self._zoom = 0
+            self.request_annotation_layout()
 
     def mousePressEvent(self, event):
+        if self.polyline_meas and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            if event.button() == Qt.MouseButton.RightButton:
+                self._polyline_finish_pressed = True
+            else:
+                point = self.mapToScene(event.pos())
+                if (self.has_photo() and 0 <= point.x() < self._photo.pixmap().width()
+                        and 0 <= point.y() < self._photo.pixmap().height()):
+                    if not self._polyline_points or QLineF(self._polyline_points[-1], point).length() > 1e-4:
+                        self._polyline_points.append(point)
+                        self._update_polyline_preview()
+                        self.polylineHint.emit(f'Polyline: {len(self._polyline_points)} vertices · Right-click to finish · Backspace: undo · Esc: cancel')
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             if self.rect_meas:
                 self._current_rect_item = QGraphicsRectItem()
@@ -1596,7 +1729,7 @@ class PhotoViewer(QGraphicsView):
                 self.right_mouse_pressed = True
                 # Hide the cursor when the magnifying glass is active
                 self.setCursor(Qt.CursorShape.BlankCursor)
-                # print('right click!')
+                self.update_magnifier(event.pos())
 
         elif event.button() == Qt.MouseButton.MiddleButton:
             self.middle_mouse_pressed = True
@@ -1613,49 +1746,16 @@ class PhotoViewer(QGraphicsView):
 
         elif self.right_mouse_pressed:
             self.setCursor(Qt.CursorShape.BlankCursor)
-            scene_pos = self.mapToScene(event.pos())
+            self.update_magnifier(event.pos())
 
-            # Adjust these values for desired magnification
-            magnify_factor = self.magnifying_factor
-
-            # Calculate the dimensions of the sub-pixmap to grab
-            grab_width = int(self.magnifying_glass_size // magnify_factor)
-            grab_height = int(self.magnifying_glass_size // magnify_factor)
-
-            # Calculate the top-left corner of the sub-pixmap to grab, such that the cursor is centered
-            grab_x = int(scene_pos.x() - grab_width / 2)
-            grab_y = int(scene_pos.y() - grab_height / 2)
-
-            # Extract the portion of the rendered scene around the cursor
-            sub_image = self.scene_image.copy(grab_x, grab_y, grab_width, grab_height)
-
-            # Convert QImage to QPixmap and scale it to achieve magnification
-            magnified_pixmap = QPixmap.fromImage(sub_image).scaled(int(self.magnifying_glass_size),
-                                                                   int(self.magnifying_glass_size),
-                                                                   Qt.AspectRatioMode.KeepAspectRatio,
-                                                                   Qt.TransformationMode.SmoothTransformation)
-
-            if hasattr(self, 'thermal_array') and isinstance(self.thermal_array,
-                                                             np.ndarray) and self.thermal_array.size > 0:
-                # Map scene_pos to image/thermal array coordinates
-                img_w, img_h = self.scene_image.width(), self.scene_image.height()
-                arr_h, arr_w = self.thermal_array.shape
-                x = int(scene_pos.x() * arr_w / img_w)
-                y = int(scene_pos.y() * arr_h / img_h)
-                if 0 <= x < arr_w and 0 <= y < arr_h:
-                    temp = self.thermal_array[y, x]
-                    self.magnifying_glass.center_temperature = temp
-                    print(temp)
-                else:
-                    self.magnifying_glass.center_temperature = None
-            else:
-                self.magnifying_glass.center_temperature = None
-
-            # Update the magnifying glass
-            self.magnifying_glass.setPos(scene_pos)
-            self.magnifying_glass.set_pixmap(magnified_pixmap)
-            self.magnifying_glass.setZValue(2)
-            self.magnifying_glass.show()
+        elif self.polyline_meas:
+            point = self.mapToScene(event.pos())
+            if self._polyline_item is not None:
+                self._polyline_hover_item.setVisible(bool(self._polyline_points)
+                                                     and 0 <= point.x() < self._photo.pixmap().width()
+                                                     and 0 <= point.y() < self._photo.pixmap().height())
+                if self._polyline_points:
+                    self._polyline_hover_item.setLine(QLineF(self._polyline_points[-1], point))
 
         elif self.rect_meas:
             if self._current_rect_item is not None:
@@ -1677,31 +1777,39 @@ class PhotoViewer(QGraphicsView):
         super(PhotoViewer, self).mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if self.rect_meas:
+        if self.polyline_meas and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            if event.button() == Qt.MouseButton.RightButton and self._polyline_finish_pressed:
+                self._polyline_finish_pressed = False
+                self._finish_polyline()
+            event.accept()
+            return
+        if self.rect_meas and event.button() == Qt.MouseButton.LeftButton:
             self.rect_meas = False
             self.origin = QPoint()
             if self._current_rect_item is not None:
                 # emit signal (end of measure)
-                self.endDrawing_rect_meas.emit(self._current_rect_item)
+                item, self._current_rect_item = self._current_rect_item, None
+                self.endDrawing_rect_meas.emit(item)
                 print('rectangle ROI added')
             self._current_rect_item = None
             self.toggleDragMode()
 
-        elif self.line_meas:
+        elif self.line_meas and event.button() == Qt.MouseButton.LeftButton:
             self.line_meas = False
 
             if self._current_line_item is not None:
                 # save measurement to image metadata
 
                 # emit signal (end of measure)
-                self.endDrawing_line_meas.emit(self._current_line_item)
+                item, self._current_line_item = self._current_line_item, None
+                self.endDrawing_line_meas.emit(item)
                 print('Line meas. added')
 
             self.origin = QPoint()
             self._current_line_item = None
             self.toggleDragMode()
 
-        elif self.point_meas:
+        elif self.point_meas and event.button() == Qt.MouseButton.LeftButton:
             # emit signal (end of measure)
             self.endDrawing_point_meas.emit(self.origin)
 
@@ -1727,13 +1835,8 @@ class PhotoViewer(QGraphicsView):
 
     # MISC
     def toggleDragMode(self):
-        if not self.rect_meas or self.point_meas or self.line_meas or self.painting:
-            if self.dragMode() == QGraphicsView.DragMode.ScrollHandDrag:
-                self.setDragMode(QGraphicsView.DragMode.NoDrag)
-            elif not self._photo.pixmap().isNull():
-                self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-        else:
-            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        drawing = any((self.rect_meas, self.point_meas, self.line_meas, self.polyline_meas, self.painting))
+        self.setDragMode(QGraphicsView.DragMode.NoDrag if drawing else QGraphicsView.DragMode.ScrollHandDrag)
 
     def showEvent(self, event):
         self.fitInView()
@@ -1752,12 +1855,15 @@ class PhotoViewer(QGraphicsView):
                              viewrect.height() / scenerect.height())
                 self.scale(factor, factor)
             self._zoom = 0
+            self.request_annotation_layout()
 
     def clean_scene(self):
+        self.cancel_polyline()
         for item in self._scene.items():
             print(type(item))
-            # Skip the MagnifyingGlass object
-            if isinstance(item, MagnifyingGlass):
+            # Keep the lens and its reusable image child together.
+            if (isinstance(item, MagnifyingGlass) or
+                    (self.magnifying_glass is not None and item.parentItem() is self.magnifying_glass)):
                 continue
 
             if isinstance(item, QGraphicsPathItem):
@@ -1772,9 +1878,16 @@ class PhotoViewer(QGraphicsView):
                 self._scene.removeItem(item)
 
     def clean_complete(self):
+        self.set_measurement_mode(None)
         self.clean_scene()
-
+        if self.magnifying_glass is not None:
+            self._scene.removeItem(self.magnifying_glass)
         self._scene = QGraphicsScene(self)
         self._photo = QGraphicsPixmapItem()
         self._scene.addItem(self._photo)
+        if self.magnifying_glass is not None:
+            self._scene.addItem(self.magnifying_glass)
         self.setScene(self._scene)
+        self._empty = True
+        self._zoom = 0
+        self.scene_image = QImage()

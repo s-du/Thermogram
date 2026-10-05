@@ -18,7 +18,7 @@ THUMBNAIL_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 ANNOTATIONS_ROLE = THUMBNAIL_ROLE + 1
 ACTIVE_ROLE = THUMBNAIL_ROLE + 2
 THUMBNAIL_STATE_ROLE = THUMBNAIL_ROLE + 3
-ANNOTATION_FIELDS = ('meas_point_list', 'meas_line_list', 'meas_rect_list')
+ANNOTATION_FIELDS = ('meas_point_list', 'meas_line_list', 'meas_rect_list', 'meas_polyline_list')
 
 
 def annotation_count(image):
@@ -89,7 +89,7 @@ class PictureListModel(QAbstractListModel):
         if role in (Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleTextRole):
             image = self.images[row]
             counts = [len(getattr(image, field, ()) or ()) for field in ANNOTATION_FIELDS]
-            detail = f'{counts[0]} spots · {counts[1]} lines · {counts[2]} areas'
+            detail = f'{counts[0]} spots · {counts[1]} lines · {counts[2]} areas · {counts[3]} polylines'
             return f'{self.names[row]}\n{annotation_count(image)} annotations ({detail})' + (
                 '\nCurrently open in the viewer' if row == self.active_row else '')
         if role == ANNOTATIONS_ROLE:

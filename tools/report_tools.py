@@ -200,7 +200,7 @@ def add_table_from_annotations(doc, annotations, title="Annotations Summary", st
     Add a table summarizing annotations to the doc.
     annotations: list of dicts or objects with annotation info
     style_template: dict with table style settings (optional)
-    annotation_type: type of annotation ('rect', 'point', 'line') to customize display
+    annotation_type: type of annotation ('rect', 'point', 'line', 'polyline') to customize display
     """
     if not annotations:
         return
@@ -231,6 +231,9 @@ def add_table_from_annotations(doc, annotations, title="Annotations Summary", st
         # For line measurements, show min/max/mean temperatures
         keys = ['name', 'tmin', 'tmax', 'tmean']
         headers = ['Name', 'Min Temp (°C)', 'Max Temp (°C)', 'Mean Temp (°C)']
+    elif annotation_type == 'polyline':
+        keys = ['name', 'vertex_count', 'total_length', 'tmin', 'tmax', 'tmean']
+        headers = ['Name', 'Vertices', 'Length (IR px)', 'Min Temp (°C)', 'Max Temp (°C)', 'Mean Temp (°C)']
     else:
         # Default: use all available keys (filtered)
         keys = []
@@ -830,6 +833,9 @@ def create_word_report(
         if hasattr(pim, 'meas_line_list') and pim.meas_line_list:
             add_table_from_annotations(doc, pim.meas_line_list, title="Line Profile Measurements", 
                                       style_template=tpl, annotation_type='line')
+        if getattr(pim, 'meas_polyline_list', []):
+            add_table_from_annotations(doc, pim.meas_polyline_list, title="Polyline Profile Measurements",
+                                      style_template=tpl, annotation_type='polyline')
         doc.add_page_break()
 
     doc.save(output_path)

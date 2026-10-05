@@ -1,14 +1,24 @@
 """Shared Qt presentation helpers used across Thermogram viewers and dialogs."""
 
-from PyQt6.QtCore import QPoint, QRectF, Qt, QTimer
-from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen
+from contextlib import contextmanager
+from itertools import count
+from math import floor
+
+from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
+from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPainterPathStroker, QPen, QTransform
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
+    QGraphicsEllipseItem,
     QGraphicsItem,
+    QGraphicsLineItem,
+    QGraphicsPathItem,
     QGraphicsTextItem,
     QGraphicsView,
 )
+
+MAGNIFIER_Z = 1000
+_LABEL_ORDER = count()
 
 
 def screen_scaled_point_size(screen=None, base_size=10) -> int:
@@ -111,6 +121,153 @@ def configure_annotation_item(item, minimum_pen_width=2.0):
     return item
 
 
+class AnnotationLabel(QGraphicsTextItem):
+    """A translucent label anchored to an image point with a device-pixel offset.
+
+    Moving the label never changes its sampled scene coordinate. Own transforms
+    provide screen-sized spacing, while ItemIgnoresTransformations keeps text
+    readable in both the viewer and QGraphicsScene exports.
+    """
+    def __init__(self, text, anchor, *, placement='above', vertex=False):
+        super().__init__(str(text))
+        self.setPos(QPointF(anchor))
+        self.document().setDocumentMargin(2)
+        self.setDefaultTextColor(QColor('black'))
+        self.background_color = QColor(255, 255, 255, 77)
+        self.placement = placement
+        self.layout_priority = 0 if vertex else 1
+        self.layout_order = next(_LABEL_ORDER)
+        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        configure_annotation_item(self)
+        height = self.boundingRect().height()
+        self.set_offset(6, -height - 6 if placement == 'above' else 6)
+
+    def set_offset(self, x, y):
+        self.setTransform(QTransform.fromTranslate(float(x), float(y)))
+
+    def paint(self, painter, option, widget=None):
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self.background_color)
+        painter.drawRoundedRect(self.boundingRect(), 3, 3)
+        painter.restore()
+        super().paint(painter, option, widget)
+
+
+def annotation_marker(anchor, radius=2):
+    marker = QGraphicsEllipseItem(-radius, -radius, radius * 2, radius * 2)
+    marker.setPos(QPointF(anchor))
+    marker.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+    marker.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+    return configure_annotation_item(marker)
+
+
+def layout_annotation_labels(scene, scene_to_device, device_bounds=None):
+    """Place labels near their anchors without collisions, in viewport/export pixels."""
+    if scene is None:
+        return
+    labels = sorted((item for item in scene.items() if isinstance(item, AnnotationLabel) and item.isVisible()),
+                    key=lambda item: (item.layout_priority, item.layout_order))
+    if not labels:
+        return
+    if device_bounds is None:
+        device_bounds = scene_to_device.mapRect(scene.sceneRect())
+    # scenePos() includes the label's own translation transform. Use its
+    # unshifted position so repeated layout passes never drift from the sample.
+    anchors = [scene_to_device.map(label.parentItem().mapToScene(label.pos())
+                                  if label.parentItem() is not None else label.pos()) for label in labels]
+    markers = [QRectF(point.x() - 4, point.y() - 4, 8, 8) for point in anchors]
+    # Device-space bins avoid comparing every label with every annotation on
+    # images with many spots. Rebuild on zoom so no stale geometry is cached.
+    obstacles, bins = [], {}
+
+    def cell_keys(rect):
+        for x in range(floor(rect.left() / 64), floor(rect.right() / 64) + 1):
+            for y in range(floor(rect.top() / 64), floor(rect.bottom() / 64) + 1):
+                yield x, y
+
+    def occupy(rect):
+        index = len(obstacles)
+        obstacles.append(rect)
+        for cell in cell_keys(rect):
+            bins.setdefault(cell, []).append(index)
+
+    for marker in markers:
+        occupy(marker)
+    strokes = []
+    for item in scene.items():
+        if not item.isVisible():
+            continue
+        if isinstance(item, QGraphicsLineItem):
+            path = QPainterPath(item.line().p1())
+            path.lineTo(item.line().p2())
+        elif isinstance(item, QGraphicsPathItem):
+            path = item.path()
+        else:
+            continue
+        path = scene_to_device.map(item.sceneTransform().map(path))
+        stroker = QPainterPathStroker()
+        stroker.setWidth(max(2., item.pen().widthF()) + 2)
+        strokes.append(stroker.createStroke(path))
+
+    def area(rect):
+        return max(0., rect.width()) * max(0., rect.height())
+
+    for label, anchor in zip(labels, anchors):
+        body = label.boundingRect()
+        width, height = body.width(), body.height()
+        best = None
+        found = False
+        for ring in range(max(4, min(12, len(labels)))):
+            gap_x, gap_y = 6 + ring * (width + 4), 6 + ring * (height + 4)
+            # First expand vertically/horizontally, not only diagonally. This
+            # keeps displaced labels close to their marker in crowded areas.
+            above = [(6, -height - gap_y), (-width - 6, -height - gap_y),
+                     (-width / 2, -height - gap_y)]
+            below = [(6, gap_y), (-width - 6, gap_y), (-width / 2, gap_y)]
+            if ring:
+                above += [(gap_x, -height - 6), (-width - gap_x, -height - 6)]
+                below += [(gap_x, 6), (-width - gap_x, 6)]
+            candidates = (above + below if label.placement == 'above' else below + above)
+            candidates += [(gap_x, -height / 2), (-width - gap_x, -height / 2)]
+            for x, y in candidates:
+                rect = body.translated(anchor + QPointF(x, y))
+                padded = rect.adjusted(-2, -2, 2, 2)
+                nearby = {index for cell in cell_keys(padded) for index in bins.get(cell, ())}
+                overlap = sum(area(padded.intersected(obstacles[index])) for index in sorted(nearby))
+                crosses_stroke = any(stroke.intersects(padded) for stroke in strokes)
+                outside = area(rect) - area(rect.intersected(device_bounds)) if device_bounds.isValid() else 0
+                score = overlap * 1000 + crosses_stroke * 10000 + outside * 10 + x * x * .001 + y * y * .001
+                if best is None or score < best[0]:
+                    best = score, x, y, padded
+                if overlap == 0 and not crosses_stroke and outside < .001:
+                    best = score, x, y, padded
+                    found = True
+                    break
+            if found:
+                break
+        _, x, y, rect = best
+        label.set_offset(x, y)
+        occupy(rect)
+
+
+@contextmanager
+def annotation_export_layout(scene, scene_to_device=None, *, transient_items=()):
+    """Lay out labels for output resolution and restore the interactive view afterwards."""
+    labels = [(item, QTransform(item.transform())) for item in scene.items() if isinstance(item, AnnotationLabel)]
+    transient = [(item, item.isVisible()) for item in transient_items if item is not None and item.scene() is scene]
+    try:
+        for item, _ in transient:
+            item.hide()
+        layout_annotation_labels(scene, scene_to_device or QTransform())
+        yield
+    finally:
+        for item, transform in labels:
+            item.setTransform(transform)
+        for item, visible in transient:
+            item.setVisible(visible)
+
+
 class ImageGraphicsView(QGraphicsView):
     """Common image view: fit-on-open, wheel zoom and button-drag panning."""
 
@@ -154,6 +311,7 @@ class ImageGraphicsView(QGraphicsView):
         self.resetTransform()
         super().fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
         self._user_zoomed = False
+        layout_annotation_labels(scene, self.viewportTransform())
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -179,6 +337,7 @@ class ImageGraphicsView(QGraphicsView):
         if 0.01 <= prospective <= 100.0:
             self.scale(factor, factor)
             self._user_zoomed = True
+            layout_annotation_labels(self.scene(), self.viewportTransform())
         event.accept()
 
     def mousePressEvent(self, event):

@@ -45,7 +45,7 @@ from tools.report_tools import create_word_report
 from utils.config import config, thermal_config
 from utils.logger import info, error, debug, warning
 from utils.exceptions import ThermogramError, FileOperationError
-from utils.ui import apply_application_font
+from utils.ui import annotation_export_layout, apply_application_font
 from utils.picture_navigation import PictureNavigationWidget
 
 
@@ -86,6 +86,7 @@ CUSTOM_IMAGES_FOLDER = config.CUSTOM_IMAGES_FOLDER
 RECT_MEAS_NAME = config.RECT_MEAS_NAME
 POINT_MEAS_NAME = config.POINT_MEAS_NAME
 LINE_MEAS_NAME = config.LINE_MEAS_NAME
+POLYLINE_MEAS_NAME = config.POLYLINE_MEAS_NAME
 
 VIEWS = config.VIEWS
 LEGEND = config.LEGEND
@@ -318,6 +319,13 @@ class DroneIrWindow(QMainWindow):
             ag.addAction(self.actionHand_selector)
             ag.addAction(self.actionSpot_meas)
             ag.addAction(self.actionLine_meas)
+            ag.addAction(self.actionPolyline_meas)
+            self.pushButton_delete_polylines = QPushButton(self)
+            self.pushButton_delete_polylines.setFixedSize(32, 32)
+            self.pushButton_delete_polylines.setIconSize(QSize(22, 22))
+            self.pushButton_delete_polylines.setToolTip('Delete all polyline measurements')
+            self.pushButton_delete_polylines.setEnabled(False)
+            self.horizontalLayout_16.addWidget(self.pushButton_delete_polylines)
 
             # Set up photo viewers
             self.viewer = wid.PhotoViewer(self)
@@ -683,6 +691,7 @@ class DroneIrWindow(QMainWindow):
             add_item_in_tree(self.model, RECT_MEAS_NAME)
             add_item_in_tree(self.model, POINT_MEAS_NAME)
             add_item_in_tree(self.model, LINE_MEAS_NAME)
+            add_item_in_tree(self.model, POLYLINE_MEAS_NAME)
             self.model.setHeaderData(0, Qt.Orientation.Horizontal, 'Added Data')
         except Exception as e:
             error(f"Failed to initialize tree view: {str(e)}")
@@ -708,6 +717,8 @@ class DroneIrWindow(QMainWindow):
             self.actionRectangle_meas.triggered.connect(self.rectangle_meas)
             self.actionSpot_meas.triggered.connect(self.point_meas)
             self.actionLine_meas.triggered.connect(self.line_meas)
+            self.actionPolyline_meas.triggered.connect(self.polyline_meas)
+            self.actionHand_selector.triggered.connect(self.hand_pan)
             self.action3D_temperature.triggered.connect(self.show_viz_threed)
             self.actionFind_maxima.triggered.connect(self.find_maxima)
             self.actionDetect_object.triggered.connect(self.detect_object)
@@ -732,6 +743,9 @@ class DroneIrWindow(QMainWindow):
             self.viewer.endDrawing_rect_meas.connect(self.add_rect_meas)
             self.viewer.endDrawing_point_meas.connect(self.add_point_meas)
             self.viewer.endDrawing_line_meas.connect(self.add_line_meas)
+            self.viewer.endDrawing_polyline_meas.connect(self.add_polyline_meas)
+            self.viewer.polylineHint.connect(lambda text: self.update_progress(text=text))
+            self.viewer.polylineCancelled.connect(self.hand_pan)
 
             # PushButtons
             self.pushButton_left.clicked.connect(lambda: self.update_img_to_preview('minus'))
@@ -743,6 +757,7 @@ class DroneIrWindow(QMainWindow):
             self.pushButton_edge_options.clicked.connect(self.edge_options)
             self.pushButton_delete_points.clicked.connect(lambda: self.remove_annotations('point'))
             self.pushButton_delete_lines.clicked.connect(lambda: self.remove_annotations('line'))
+            self.pushButton_delete_polylines.clicked.connect(lambda: self.remove_annotations('polyline'))
             self.pushButton_delete_area.clicked.connect(lambda: self.remove_annotations('area'))
             self.pushButton_reset_range.clicked.connect(self.reset_temp_range)
             self.pushButton_heatflow.clicked.connect(self.viz_heatflow)
@@ -1374,6 +1389,40 @@ class DroneIrWindow(QMainWindow):
 
         self.hand_pan()
 
+    def add_polyline_meas(self, path_item, vertices):
+        annotation = tt.PolylineMeas(path_item, vertices)
+        try:
+            sx, sy = self._get_scene_to_raw_scale()
+            annotation.compute_data(self.work_image.raw_data_undis, scale_x=sx, scale_y=sy)
+            annotation.compute_highlights()
+            annotation.create_items(temp_unit=self.temp_unit)
+        except ValueError as exc:
+            if path_item.scene() is self.viewer.scene():
+                self.viewer.scene().removeItem(path_item)
+            self.hand_pan()
+            QMessageBox.warning(self, 'Invalid polyline', str(exc))
+            return
+        self.work_image.nb_meas_polyline += 1
+        annotation.name = f'polyline_measure_{self.work_image.nb_meas_polyline}'
+        self.work_image.meas_polyline_list.append(annotation)
+        for item in [annotation.main_item, *annotation.spot_items, *annotation.text_items]:
+            if item.scene() is not self.viewer.scene():
+                self.viewer.add_item_from_annot(item)
+        self._refresh_navigation_annotations()
+        category = self.model.findItems(POLYLINE_MEAS_NAME)[0]
+        add_item_in_tree(category, annotation.name)
+        self.treeView.expandAll()
+        self.hand_pan()
+        self.update_progress(text=f'Polyline saved: {len(vertices)} vertices · {annotation.total_length:.1f} IR pixels')
+        self._show_polyline_measurement(annotation)
+
+    def _show_polyline_measurement(self, annotation):
+        from polyline_dialog import PolylineMeasurementDialog
+        dialog = PolylineMeasurementDialog(annotation, self.dest_path_post,
+                                            self.work_image.raw_data_undis.shape,
+                                            temp_unit=self.temp_unit, parent=self)
+        dialog.exec()
+
     def add_point_meas(self, qpointf):
         # create annotation (object)
         new_pt_annot = tt.PointMeas(qpointf)
@@ -1405,8 +1454,7 @@ class DroneIrWindow(QMainWindow):
         try:
             if self.actionRectangle_meas.isChecked():
                 # Activate drawing tool
-                self.viewer.rect_meas = True
-                self.viewer.toggleDragMode()
+                self.viewer.set_measurement_mode('rect')
         except Exception as e:
             error(f"Failed to activate rectangle measurement: {str(e)}")
 
@@ -1415,8 +1463,7 @@ class DroneIrWindow(QMainWindow):
         try:
             if self.actionSpot_meas.isChecked():
                 # Activate drawing tool
-                self.viewer.point_meas = True
-                self.viewer.toggleDragMode()
+                self.viewer.set_measurement_mode('point')
         except Exception as e:
             error(f"Failed to activate point measurement: {str(e)}")
 
@@ -1425,10 +1472,13 @@ class DroneIrWindow(QMainWindow):
         try:
             if self.actionLine_meas.isChecked():
                 # Activate drawing tool
-                self.viewer.line_meas = True
-                self.viewer.toggleDragMode()
+                self.viewer.set_measurement_mode('line')
         except Exception as e:
             error(f"Failed to activate line measurement: {str(e)}")
+
+    def polyline_meas(self):
+        if self.actionPolyline_meas.isChecked():
+            self.viewer.set_measurement_mode('polyline')
 
     def remove_annotations(self, type):
         if type == 'point':
@@ -1437,6 +1487,8 @@ class DroneIrWindow(QMainWindow):
             self.images[self.active_image].meas_line_list = []
         elif type == 'area':
             self.images[self.active_image].meas_rect_list = []
+        elif type == 'polyline':
+            self.images[self.active_image].meas_polyline_list = []
 
         self.retrace_items()
 
@@ -1451,12 +1503,14 @@ class DroneIrWindow(QMainWindow):
         add_item_in_tree(self.model, RECT_MEAS_NAME)
         add_item_in_tree(self.model, POINT_MEAS_NAME)
         add_item_in_tree(self.model, LINE_MEAS_NAME)
+        add_item_in_tree(self.model, POLYLINE_MEAS_NAME)
 
         self.model.setHeaderData(0, Qt.Orientation.Horizontal, 'Meas. Data')
 
         point_cat = self.model.findItems(POINT_MEAS_NAME)
         rect_cat = self.model.findItems(RECT_MEAS_NAME)
         line_cat = self.model.findItems(LINE_MEAS_NAME)
+        polyline_cat = self.model.findItems(POLYLINE_MEAS_NAME)
 
         for i, point in enumerate(self.work_image.meas_point_list):
             desc = point.name
@@ -1483,6 +1537,11 @@ class DroneIrWindow(QMainWindow):
                 self.viewer.add_item_from_annot(item)
 
             self.viewer.add_item_from_annot(line.main_item)
+
+        for polyline in getattr(self.work_image, 'meas_polyline_list', []):
+            add_item_in_tree(polyline_cat[0], polyline.name)
+            for item in [polyline.main_item, *polyline.spot_items, *polyline.text_items]:
+                self.viewer.add_item_from_annot(item)
 
     def refresh_measurements_from_raw_data(self):
         """Recompute all measurement values/items from current raw thermal data."""
@@ -1518,6 +1577,11 @@ class DroneIrWindow(QMainWindow):
                 line.compute_highlights()
                 line.create_items(temp_unit=self.temp_unit)
 
+        for polyline in getattr(self.work_image, 'meas_polyline_list', []):
+            polyline.compute_data(raw_data)
+            polyline.compute_highlights()
+            polyline.create_items(temp_unit=self.temp_unit)
+
     def change_meas_color(self):
         self.viewer.change_meas_color()
         self.switch_image_data()
@@ -1533,7 +1597,7 @@ class DroneIrWindow(QMainWindow):
         item = self.model.itemFromIndex(index)
 
         # Check if the clicked item is a second level item (annotation object)
-        if item and item.parent() and item.parent().text() in [RECT_MEAS_NAME, POINT_MEAS_NAME, LINE_MEAS_NAME]:
+        if item and item.parent() and item.parent().text() in [RECT_MEAS_NAME, POINT_MEAS_NAME, LINE_MEAS_NAME, POLYLINE_MEAS_NAME]:
             # Create Context Menu
             contextMenu = QMenu(self.treeView)  # Use None as parent if self.treeView causes issues
 
@@ -1549,43 +1613,26 @@ class DroneIrWindow(QMainWindow):
             contextMenu.exec(global_point)
 
     def deleteAnnotation(self, item):
-        # Implement the logic to delete the annotation
-        lookup_text = item.text()
-        print(f"Deleting annotation: {lookup_text}")
-        if 'line' in lookup_text:
-            for i, annot in enumerate(self.images[self.active_image].meas_line_list):
-                if annot.name == lookup_text:
-                    remove_index = i
-                    break
-
-            if remove_index != -1:
-                self.images[self.active_image].meas_line_list.pop(remove_index)
-
-        if 'rect' in lookup_text:
-            for i, annot in enumerate(self.images[self.active_image].meas_rect_list):
-                if annot.name == lookup_text:
-                    remove_index = i
-                    break
-
-            if remove_index != -1:
-                self.images[self.active_image].meas_rect_list.pop(remove_index)
-
-        if 'spot' in lookup_text:
-            for i, annot in enumerate(self.images[self.active_image].meas_point_list):
-                if annot.name == lookup_text:
-                    remove_index = i
-                    break
-
-            if remove_index != -1:
-                self.images[self.active_image].meas_point_list.pop(remove_index)
-
-        # retrace items
-        self.retrace_items()
+        categories = {LINE_MEAS_NAME: 'meas_line_list', RECT_MEAS_NAME: 'meas_rect_list',
+                      POINT_MEAS_NAME: 'meas_point_list', POLYLINE_MEAS_NAME: 'meas_polyline_list'}
+        field = categories.get(item.parent().text()) if item.parent() is not None else None
+        for index, annotation in enumerate(getattr(self.work_image, field, []) if field else []):
+            if annotation.name == item.text():
+                getattr(self.work_image, field).pop(index)
+                self.retrace_items()
+                return
 
     def showAnnotation(self, item):
         # Implement the logic to show the annotation
         lookup_text = item.text()
         print(f"Deleting annotation: {lookup_text}")
+
+        if item.parent() is not None and item.parent().text() == POLYLINE_MEAS_NAME:
+            for annotation in getattr(self.work_image, 'meas_polyline_list', []):
+                if annotation.name == lookup_text:
+                    self._show_polyline_measurement(annotation)
+                    return
+            return
 
         if 'line' in lookup_text:
             for i, annot in enumerate(self.images[self.active_image].meas_line_list):
@@ -2385,6 +2432,7 @@ class DroneIrWindow(QMainWindow):
         self.pushButton_delete_area.setEnabled(True)
         self.pushButton_delete_points.setEnabled(True)
         self.pushButton_delete_lines.setEnabled(True)
+        self.pushButton_delete_polylines.setEnabled(True)
 
         # Enable action
         self.actionHand_selector.setEnabled(True)
@@ -2393,6 +2441,7 @@ class DroneIrWindow(QMainWindow):
         self.actionRectangle_meas.setEnabled(True)
         self.actionSpot_meas.setEnabled(True)
         self.actionLine_meas.setEnabled(True)
+        self.actionPolyline_meas.setEnabled(True)
         self.action3D_temperature.setEnabled(True)
         self.actionFind_maxima.setEnabled(True)
         self.actionProcess_all.setEnabled(not self.is_ortho_mode)
@@ -2451,9 +2500,11 @@ class DroneIrWindow(QMainWindow):
 
     def toggle_thermal_actions(self, enable=True):
         if not enable:
+            self.hand_pan()
             self.actionRectangle_meas.setEnabled(False)
             self.actionSpot_meas.setEnabled(False)
             self.actionLine_meas.setEnabled(False)
+            self.actionPolyline_meas.setEnabled(False)
             self.action3D_temperature.setEnabled(False)
             self.actionFind_maxima.setEnabled(False)
             self.actionCompose.setEnabled(False)
@@ -2462,6 +2513,7 @@ class DroneIrWindow(QMainWindow):
             self.actionRectangle_meas.setEnabled(True)
             self.actionSpot_meas.setEnabled(True)
             self.actionLine_meas.setEnabled(True)
+            self.actionPolyline_meas.setEnabled(bool(self.images) and self.tabWidget.currentIndex() == 0)
             self.action3D_temperature.setEnabled(True)
             self.actionFind_maxima.setEnabled(True)
             self.actionCompose.setEnabled(True)
@@ -2727,7 +2779,10 @@ class DroneIrWindow(QMainWindow):
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
             if include_measurements:
-                self.viewer._scene.render(painter, QRectF(0, 0, content_width, content_height), scene_rect)
+                with annotation_export_layout(self.viewer._scene,
+                                              QTransform.fromTranslate(-scene_rect.x(), -scene_rect.y()),
+                                              transient_items=(self.viewer.magnifying_glass,)):
+                    self.viewer._scene.render(painter, QRectF(0, 0, content_width, content_height), scene_rect)
             else:
                 if photo_pixmap is not None and not photo_pixmap.isNull():
                     painter.drawPixmap(0, 0, photo_pixmap)
@@ -2930,6 +2985,7 @@ class DroneIrWindow(QMainWindow):
         self.pushButton_delete_area.setEnabled(False)
         self.pushButton_delete_points.setEnabled(False)
         self.pushButton_delete_lines.setEnabled(False)
+        self.pushButton_delete_polylines.setEnabled(False)
         self.pushButton_right.setEnabled(False)
         self.pushButton_left.setEnabled(False)
         self.pushButton_match.setEnabled(False)
@@ -2946,6 +3002,7 @@ class DroneIrWindow(QMainWindow):
         self.actionRectangle_meas.setEnabled(False)
         self.actionSpot_meas.setEnabled(False)
         self.actionLine_meas.setEnabled(False)
+        self.actionPolyline_meas.setEnabled(False)
         self.action3D_temperature.setEnabled(False)
         self.actionFind_maxima.setEnabled(False)
         self.actionProcess_all.setEnabled(False)
@@ -3422,6 +3479,7 @@ class DroneIrWindow(QMainWindow):
             self.work_image = None
             return
 
+        self.hand_pan()
         max_idx = len(self.images) - 1
 
         if direction == 'minus':
@@ -3702,17 +3760,21 @@ class DroneIrWindow(QMainWindow):
             index: Index of the newly selected tab
         """
         if index == 1:
+            self.hand_pan()
             self.actionRectangle_meas.setDisabled(True)
             self.actionSpot_meas.setDisabled(True)
             self.actionLine_meas.setDisabled(True)
+            self.actionPolyline_meas.setDisabled(True)
         else:
             self.actionRectangle_meas.setDisabled(False)
             self.actionSpot_meas.setDisabled(False)
             self.actionLine_meas.setDisabled(False)
+            self.actionPolyline_meas.setEnabled(bool(self.images) and self.comboBox_view.currentIndex() == 0)
 
     def hand_pan(self):
         # switch back to hand tool
         self.actionHand_selector.setChecked(True)
+        self.viewer.set_measurement_mode(None)
 
     def write_json(self, dictionary):
         # Serializing json
@@ -3750,6 +3812,8 @@ class DroneIrWindow(QMainWindow):
         add_icon(res.find('img/svg_icons/info.svg'), self.actionInfo)
         add_icon(res.find('img/svg_icons/point.svg'), self.actionSpot_meas)
         add_icon(res.find('img/svg_icons/line.svg'), self.actionLine_meas)
+        add_icon(res.find('img/svg_icons/polyline.svg'), self.actionPolyline_meas)
+        add_icon(res.find('img/svg_icons/delete_polyline.svg'), self.pushButton_delete_polylines)
         add_icon(res.find('img/svg_icons/compare.svg'), self.actionCompose)
         add_icon(res.find('img/svg_icons/edge_mix.svg'), self.actionCreate_edge_mix)
         add_icon(res.find('img/svg_icons/3d.svg'), self.action3D_temperature)
@@ -3765,9 +3829,9 @@ class DroneIrWindow(QMainWindow):
         add_icon(res.find('img/svg_icons/hist.svg'), self.pushButton_optimhisto)
 
         add_icon(res.find('img/svg_icons/color_meas.svg'), self.pushButton_meas_color)
-        add_icon(res.find('img/del_spot.png'), self.pushButton_delete_points)
-        add_icon(res.find('img/del_line.png'), self.pushButton_delete_lines)
-        add_icon(res.find('img/del_rect.png'), self.pushButton_delete_area)
+        add_icon(res.find('img/svg_icons/delete_point.svg'), self.pushButton_delete_points)
+        add_icon(res.find('img/svg_icons/delete_line.svg'), self.pushButton_delete_lines)
+        add_icon(res.find('img/svg_icons/delete_rectangle.svg'), self.pushButton_delete_area)
 
     # TEMPERATURE UNIT CONVERSION HELPERS
     @staticmethod
@@ -3840,6 +3904,9 @@ class DroneIrWindow(QMainWindow):
                         line.spot_items.clear()
                         line.text_items.clear()
                         line.create_items(temp_unit=self.temp_unit)
+
+                    for polyline in getattr(self.work_image, 'meas_polyline_list', []):
+                        polyline.create_items(temp_unit=self.temp_unit)
 
                     # Refresh annotations and preview
                     self.retrace_items()

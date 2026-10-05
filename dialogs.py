@@ -3612,19 +3612,22 @@ class ReportConfigDialog(QtWidgets.QDialog):
 
 # MeasLineDialog
 class MeasLineDialog(QtWidgets.QDialog):
-    def __init__(self, data, temp_unit='C'):
-        QtWidgets.QDialog.__init__(self)
+    def __init__(self, data, temp_unit='C', *, polyline=None, parent=None):
+        QtWidgets.QDialog.__init__(self, parent)
         basepath = os.path.dirname(__file__)
         basename = 'meas_dialog_2d'
         uifile = os.path.join(basepath, 'ui/%s.ui' % basename)
         loadUi(uifile, self)
 
-        self.setWindowTitle('Line Measurement')
+        self.setWindowTitle('Polyline Measurement' if polyline is not None else 'Line Measurement')
         self.temp_unit = temp_unit
+        self.polyline = polyline
 
         self.data = data
-        self.y_values = data
-        self.x_values = np.arange(len(self.y_values))
+        self.y_values = np.asarray(data, dtype=float)
+        if self.y_values.ndim != 1 or not np.any(np.isfinite(self.y_values)):
+            raise ValueError('No valid temperatures are available for this profile')
+        self.x_values = polyline.sample_distances if polyline is not None else np.arange(len(self.y_values))
 
         self.highlights = self.create_highlights()
 
@@ -3657,6 +3660,24 @@ class MeasLineDialog(QtWidgets.QDialog):
             ax.plot(min_x, min_y, 'o', color='blue', markersize=7, label='Local Minima',
                     markeredgecolor='black', markeredgewidth=0.5)
 
+        self.segment_boundaries = []
+        if polyline is not None:
+            for number, (distance, index) in enumerate(zip(polyline.vertex_distances, polyline.vertex_indices), 1):
+                boundary = ax.axvline(distance, color='#7253a6', linestyle='--', linewidth=1.3,
+                                      alpha=.8, label='Vertices / segment breaks' if number == 1 else None)
+                self.segment_boundaries.append(boundary)
+                ax.text(distance, .96 if number % 2 else .89, f'P{number}',
+                        transform=ax.get_xaxis_transform(), ha='center', va='top', color='#5c388b',
+                        fontsize=9, bbox={'facecolor': 'white', 'edgecolor': 'none', 'alpha': .8, 'pad': 1.5})
+                ax.plot(distance, self.y_values[index], 's', color='#ffbf47', markersize=6,
+                        markeredgecolor='#5a4316', zorder=5)
+            for segment, (start, end) in enumerate(zip(polyline.vertex_distances[:-1], polyline.vertex_distances[1:]), 1):
+                if segment % 2:
+                    ax.axvspan(start, end, color='#1f77b4', alpha=.05)
+                ax.text((start + end) / 2, .025, f'S{segment}', transform=ax.get_xaxis_transform(),
+                        ha='center', va='bottom', color='#64748b', fontsize=8)
+            ax.margins(x=.03, y=.15)
+
         # Convert y-axis ticks to display unit
         if self.temp_unit == 'F':
             import matplotlib.ticker as mticker
@@ -3664,7 +3685,7 @@ class MeasLineDialog(QtWidgets.QDialog):
                 lambda y, _: f"{y * 9.0 / 5.0 + 32.0:.1f}"))
 
         # Aesthetics
-        ax.set_xlabel("Length [pixels]", fontsize=10)
+        ax.set_xlabel('Distance along polyline [IR pixels]' if polyline is not None else 'Length [pixels]', fontsize=10)
         ax.set_ylabel(f"Temperature [{self._unit_suffix()}]", fontsize=10)
         ax.tick_params(axis='both', which='major', labelsize=9)
         ax.grid(True, linestyle='--', linewidth=0.5, alpha=0.7)
@@ -3722,9 +3743,10 @@ class MeasLineDialog(QtWidgets.QDialog):
 
     def create_highlights(self):
         # Basic stats
-        self.tmax = np.amax(self.y_values)
-        self.tmin = np.amin(self.y_values)
-        self.tmean = np.mean(self.y_values)
+        finite = self.y_values[np.isfinite(self.y_values)]
+        self.tmax = np.max(finite)
+        self.tmin = np.min(finite)
+        self.tmean = np.mean(finite)
 
         suffix = self._unit_suffix()
         highlights = [
@@ -3737,10 +3759,12 @@ class MeasLineDialog(QtWidgets.QDialog):
         self.local_max_idx, self.local_min_idx = tt.find_local_extrema(self.y_values, order=20, max_points=4)
 
         for i, idx in enumerate(self.local_max_idx):
-            highlights.append([f"Local Max {i + 1} @ {idx}", f"{self._display_temp(self.y_values[idx], self.temp_unit):.2f}"])
+            location = f'{self.x_values[idx]:.1f} IR px' if self.polyline is not None else str(idx)
+            highlights.append([f"Local Max {i + 1} @ {location}", f"{self._display_temp(self.y_values[idx], self.temp_unit):.2f}"])
 
         for i, idx in enumerate(self.local_min_idx):
-            highlights.append([f"Local Min {i + 1} @ {idx}", f"{self._display_temp(self.y_values[idx], self.temp_unit):.2f}"])
+            location = f'{self.x_values[idx]:.1f} IR px' if self.polyline is not None else str(idx)
+            highlights.append([f"Local Min {i + 1} @ {location}", f"{self._display_temp(self.y_values[idx], self.temp_unit):.2f}"])
 
         return highlights
 

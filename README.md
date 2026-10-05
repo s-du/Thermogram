@@ -45,7 +45,7 @@ The app offers the following key features:
     - Manual and point-to-point RGB/infrared alignment with residual-error feedback
     - Optional calibration-based RGB lens correction during folder import
 - Measurement and Analysis
-    - Spot, line and rectangle measurements
+    - Spot, line, polyline and rectangle measurements
     - Advanced maxima detection (local maxima and minima)
     - Grounded-DINO for object detection
     - Segment Anything (SAM) for object segmentation
@@ -61,7 +61,7 @@ The app offers the following key features:
 The **Pictures** dock on the left combines the filename selector and previous/next
 arrows with a resizable thumbnail grid. Click a picture to open it. Use Ctrl/Shift
 or drag a selection rectangle to select several pictures; gold badges show the
-number of spot, line and area annotations. The current picture is marked **Viewing**.
+number of spot, line, polyline and area annotations. The current picture is marked **Viewing**.
 
 Right-click the selection and choose **Batch export…**, or use **Export selection…**,
 to open the export dialog with those pictures preselected. The toolbar batch export
@@ -69,6 +69,34 @@ still selects all pictures by default. Thumbnails load on demand in the backgrou
 with a bounded cache, without reading thermal data or creating full-size RGB crops.
 Use the size slider to adjust the grid, and **Views → Picture navigation** to restore
 the dock if it has been closed.
+
+### Polyline measurements
+
+Select **Polyline meas.** in the toolbar, then left-click the thermal image to add
+vertices. Right-click to finish (at least two distinct vertices). **Backspace** or
+**Delete** removes the last vertex; **Esc** cancels the unfinished path. Wheel zoom
+and middle-button panning remain available while placing points.
+
+The measurement dialog shows numbered vertices on a zoomable image and the
+temperature profile along the complete path. Dashed **P1…Pn** boundaries, alternating
+segment shading and **S1…Sn** labels identify each segment without introducing false
+temperature discontinuities at bends. Select a vertex in the table to highlight
+it on both the image and plot. Distances and sampling use native IR pixels,
+independently of preview size or zoom; Fahrenheit is a display conversion only.
+
+Saved polylines appear in the annotation tree and thumbnail badges, can be reopened
+or deleted like other measurements, and are included in annotated-view exports and
+report summaries.
+
+Measurement labels share a semi-transparent background and screen-sized spacing.
+Nearby labels are arranged to reduce overlaps while their markers stay at the
+actual sample locations. Annotated exports arrange labels for the output
+resolution rather than using the current viewer zoom.
+
+With the hand tool selected, hold the right mouse button for the magnifier.
+**Ctrl + wheel** changes its diameter; **Shift + wheel** changes magnification.
+The lens and temperature readout stay screen-sized and above annotations, and
+the temporary magnifier is not included in annotated exports.
 
 ### Edge Fusion workshop
 

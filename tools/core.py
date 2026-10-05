@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import QGraphicsEllipseItem, QGraphicsTextItem
 from PyQt6.QtGui import QImage, QPainter, QPixmap
 import subprocess
 from types import SimpleNamespace
-from utils.ui import configure_annotation_item
+from utils.ui import AnnotationLabel, annotation_marker, configure_annotation_item
 
 
 # Paths
@@ -706,6 +706,8 @@ class ProcessedIm:
         self.meas_point_list = []
         self.nb_meas_line = 0  # number of line measurements (classes)
         self.meas_line_list = []
+        self.nb_meas_polyline = 0
+        self.meas_polyline_list = []
 
         # for custom images
         self.nb_custom_imgs = 0
@@ -1073,22 +1075,11 @@ class PointMeas:
         return '°F' if unit == 'F' else '°C'
 
     def create_items(self, temp_unit='C'):
-        self.ellipse_item = QGraphicsEllipseItem()
-
-        p1 = QPointF(self.qpoint.x() - 2, self.qpoint.y() - 2)
-        p2 = QPointF(self.qpoint.x() + 2, self.qpoint.y() + 2)
-
-        r = QRectF(p1, p2)
-        self.ellipse_item.setRect(r)
+        self.ellipse_item = annotation_marker(self.qpoint)
 
         temp = float(self._display_temp(self.temp, temp_unit))
         suffix = self._unit_suffix(temp_unit)
-        self.text_item = QGraphicsTextItem()
-        self.text_item.setPos(self.qpoint)
-        self.text_item.setHtml(
-            f"<div style='background-color:rgba(255, 255, 255, 0.3);'>{temp:.2f}{suffix}</div>")
-        configure_annotation_item(self.ellipse_item)
-        configure_annotation_item(self.text_item)
+        self.text_item = AnnotationLabel(f'{temp:.2f}{suffix}', self.qpoint)
 
 
 class LineMeas:
@@ -1099,12 +1090,19 @@ class LineMeas:
         self.text_items = []
         self.coords = []
         self.data_roi = []
+        self.sample_points = np.empty((0, 2))
+        self._scale_x = self._scale_y = 1.0
 
         self.tmin = 0
         self.tmax = 0
         self.tmean = 0
 
-    def compute_data(self, raw_data, scale_x=1.0, scale_y=1.0):
+    def compute_data(self, raw_data, scale_x=None, scale_y=None):
+        if scale_x is not None:
+            self._scale_x = float(scale_x)
+        if scale_y is not None:
+            self._scale_y = float(scale_y)
+        scale_x, scale_y = self._scale_x, self._scale_y
         start_point = self.main_item.line().p1()
         end_point = self.main_item.line().p2()
         P1 = np.array([start_point.x() * scale_x, start_point.y() * scale_y])
@@ -1143,6 +1141,7 @@ class LineMeas:
         # Get intensities from the image
         itbuffer[:, 2] = raw_data[itbuffer[:, 1].astype(int), itbuffer[:, 0].astype(int)]
         self.data_roi = itbuffer[:, 2]
+        self.sample_points = itbuffer[:, :2] / np.array([scale_x, scale_y])
 
     def compute_highlights(self):
         from tools import thermal_tools as tt
@@ -1174,33 +1173,117 @@ class LineMeas:
         P2 = np.array([end_point.x(), end_point.y()])
         num_points = len(self.data_roi)
 
-        xs = np.linspace(P1[0], P2[0], num_points)
-        ys = np.linspace(P1[1], P2[1], num_points)
+        points = self.sample_points if len(self.sample_points) == num_points else np.column_stack((
+            np.linspace(P1[0], P2[0], num_points, endpoint=False),
+            np.linspace(P1[1], P2[1], num_points, endpoint=False)))
 
         suffix = self._unit_suffix(temp_unit)
         for i, idx in enumerate(np.concatenate((self.local_maxima, self.local_minima))):
-            x, y = xs[idx], ys[idx]
+            x, y = points[idx]
             temp = self._display_temp(self.data_roi[idx], temp_unit)
             temp_str = f"{temp:.2f}{suffix}"
 
-            # Create ellipse
-            ellipse = QGraphicsEllipseItem()
-            p1 = QPointF(x - 2, y - 2)
-            p2 = QPointF(x + 2, y + 2)
-            ellipse.setRect(QRectF(p1, p2))
-
-            # Create text with vertical offset to avoid overlapping
-            text = QGraphicsTextItem()
-            vertical_offset = (-25 if i % 2 == 0 else 0)
-            text.setPos(QPointF(x, y + vertical_offset))
-            text.setHtml(
-                f"<div style='background-color:rgba(255, 255, 255, 0.3);'>{temp_str}</div>"
-            )
-            configure_annotation_item(ellipse)
-            configure_annotation_item(text)
+            anchor = QPointF(x, y)
+            ellipse = annotation_marker(anchor)
+            text = AnnotationLabel(temp_str, anchor, placement='above' if i % 2 == 0 else 'below')
 
             self.spot_items.append(ellipse)
             self.text_items.append(text)
+
+
+class PolylineMeas(LineMeas):
+    """An open, piecewise linear profile sampled in native thermal coordinates."""
+    def __init__(self, item, vertices):
+        super().__init__(item)
+        self.vertices = [QPointF(point) for point in vertices]
+        self._scale_x = self._scale_y = 1.0
+        self.sample_points = np.empty((0, 2))
+        self.sample_distances = np.empty(0)
+        self.vertex_indices = np.empty(0, dtype=int)
+        self.raw_vertices = np.empty((0, 2))
+        self.vertex_distances = np.empty(0)
+        self.total_length = 0.0
+        self.vertex_count = len(self.vertices)
+
+    def compute_data(self, raw_data, scale_x=None, scale_y=None):
+        if raw_data is None or raw_data.ndim != 2 or not raw_data.size:
+            raise ValueError('No thermal data is available for this polyline')
+        if scale_x is not None:
+            self._scale_x = float(scale_x)
+        if scale_y is not None:
+            self._scale_y = float(scale_y)
+        scale = np.array([self._scale_x, self._scale_y])
+        if not np.all(np.isfinite(scale)) or np.any(scale <= 0):
+            raise ValueError('Invalid scene-to-thermal scale')
+        scene_vertices = np.array([[point.x(), point.y()] for point in self.vertices], dtype=float)
+        if len(scene_vertices) < 2 or not np.all(np.isfinite(scene_vertices)):
+            raise ValueError('A polyline needs at least two valid vertices')
+        raw_vertices = scene_vertices * scale
+        height, width = raw_data.shape
+        if (np.any(raw_vertices < 0) or np.any(raw_vertices[:, 0] >= width)
+                or np.any(raw_vertices[:, 1] >= height)):
+            raise ValueError('Polyline vertices must be inside the thermal image')
+        lengths = np.linalg.norm(np.diff(raw_vertices, axis=0), axis=1)
+        if np.any(lengths <= 1e-8):
+            raise ValueError('Consecutive polyline vertices must be different')
+        self.raw_vertices = raw_vertices
+        self.vertex_distances = np.r_[0., np.cumsum(lengths)]
+        self.total_length = float(self.vertex_distances[-1])
+        point_parts, distance_parts, indices = [], [], [0]
+        sample_count = 0
+        for segment, length in enumerate(lengths):
+            # Include every endpoint exactly once, with <= 1 native IR pixel
+            # between samples. No shortcut is taken across a bend.
+            intervals = max(1, int(np.ceil(length)))
+            fractions = np.linspace(0., 1., intervals + 1)
+            if segment:
+                fractions = fractions[1:]
+            points = (scene_vertices[segment] + fractions[:, None]
+                      * (scene_vertices[segment + 1] - scene_vertices[segment]))
+            point_parts.append(points)
+            distance_parts.append(self.vertex_distances[segment] + fractions * length)
+            sample_count += len(points)
+            indices.append(sample_count - 1)
+        self.sample_points = np.concatenate(point_parts)
+        self.sample_distances = np.concatenate(distance_parts)
+        self.vertex_indices = np.array(indices, dtype=int)
+        raw_points = self.sample_points * scale
+        xs = np.clip(np.rint(raw_points[:, 0]).astype(int), 0, width - 1)
+        ys = np.clip(np.rint(raw_points[:, 1]).astype(int), 0, height - 1)
+        self.data_roi = np.asarray(raw_data[ys, xs], dtype=float)
+        # Orthomosaics may contain NoData pixels. Preserve gaps in the plot,
+        # but never let NaN/Inf poison the measurement statistics.
+        self.data_roi[~np.isfinite(self.data_roi)] = np.nan
+        if not np.any(np.isfinite(self.data_roi)):
+            raise ValueError('The polyline contains no valid temperature samples')
+
+    def compute_highlights(self):
+        from tools import thermal_tools as tt
+        self.tmax = float(np.nanmax(self.data_roi))
+        self.tmin = float(np.nanmin(self.data_roi))
+        self.tmean = float(np.nanmean(self.data_roi))
+        self.local_maxima, self.local_minima = tt.find_local_extrema(self.data_roi, order=10)
+
+    def create_items(self, temp_unit='C'):
+        self.spot_items.clear()
+        self.text_items.clear()
+        configure_annotation_item(self.main_item)
+
+        def marker(point, label, radius):
+            ellipse = annotation_marker(point, radius)
+            text = AnnotationLabel(label, point, vertex=radius == 4)
+            self.spot_items.append(ellipse)
+            self.text_items.append(text)
+
+        for number, point in enumerate(self.vertices, 1):
+            marker(point, f'P{number}', 4)
+        vertex_samples = set(self.vertex_indices)
+        for index in np.concatenate((self.local_maxima, self.local_minima)):
+            if index in vertex_samples:
+                continue
+            x, y = self.sample_points[index]
+            temp = self._display_temp(self.data_roi[index], temp_unit)
+            marker(QPointF(x, y), f'{temp:.2f}{self._unit_suffix(temp_unit)}', 2)
 
 
 class RectMeas:
@@ -1381,21 +1464,9 @@ class RectMeas:
 
     def create_labelled_point(self, x, y, string):
         print(x, y)
-        ellipse_item = QGraphicsEllipseItem()
         qpoint = QPointF(x, y)
-
-        p1 = QPointF(x - 2, y - 2)
-        p2 = QPointF(x + 2, y + 2)
-
-        r = QRectF(p1, p2)
-        ellipse_item.setRect(r)
-
-        text_item = QGraphicsTextItem()
-        text_item.setPos(qpoint)
-        text_item.setHtml(
-            "<div style='background-color:rgba(255, 255, 255, 0.3);'>" + string + "</div>")
-        configure_annotation_item(ellipse_item)
-        configure_annotation_item(text_item)
+        ellipse_item = annotation_marker(qpoint)
+        text_item = AnnotationLabel(string, qpoint)
 
         self.text_items.append(text_item)
         self.ellipse_items.append(ellipse_item)

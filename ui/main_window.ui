@@ -311,6 +311,7 @@
    <addaction name="actionRectangle_meas"/>
    <addaction name="actionSpot_meas"/>
    <addaction name="actionLine_meas"/>
+   <addaction name="actionPolyline_meas"/>
    <addaction name="separator"/>
    <addaction name="actionCompose"/>
    <addaction name="actionCreate_edge_mix"/>
@@ -1438,6 +1439,20 @@
    </property>
    <property name="toolTip">
     <string>Measure temperature along a line</string>
+   </property>
+  </action>
+  <action name="actionPolyline_meas">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="enabled">
+    <bool>false</bool>
+   </property>
+   <property name="text">
+    <string>Polyline meas.</string>
+   </property>
+   <property name="toolTip">
+    <string>Left-click to add polyline vertices, right-click to finish. Backspace to undo, Esc to cancel.</string>
    </property>
   </action>
   <action name="actionOptions">

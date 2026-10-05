@@ -55,4 +55,6 @@ output/
 # Test runtime artifacts
 tests/_runtime/*
 !tests/_runtime/.gitkeep
-upoming.MD
+
+# AI related
+upcoming.MD
