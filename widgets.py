@@ -1114,9 +1114,9 @@ class PhotoViewer(QGraphicsView):
         self._current_path = None
 
         # define custom cursor
-        cur_img = res.find('img/circle.png')
-        self.cur_pixmap = QPixmap(cur_img)
-        pixmap_scaled = self.cur_pixmap.scaledToWidth(12)
+        cur_img = res.find('img/svg_icons/circle.svg')
+        self.cur_pixmap = QIcon(cur_img).pixmap(QSize(12, 12))
+        pixmap_scaled = self.cur_pixmap
         self.brush_cur = QCursor(pixmap_scaled)
 
         # measurement main color
