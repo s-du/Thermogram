@@ -17,7 +17,6 @@ from PyQt6.QtWidgets import QGraphicsEllipseItem, QGraphicsTextItem
 from PyQt6.QtGui import QImage, QPainter, QPixmap
 import subprocess
 from types import SimpleNamespace
-from tools import thermal_tools as tt
 from utils.ui import configure_annotation_item
 
 
@@ -861,6 +860,8 @@ class ProcessedIm:
         return canvas
 
     def update_temperature_histogram(self, canvas, bins=50, temp_unit='C'):
+        # Local import avoids core <-> thermal_tools initialization cycles.
+        from tools import thermal_tools as tt
         if canvas is None or not hasattr(canvas, 'ax'):
             print("Warning: Tried to update histogram, but canvas is None or incomplete.")
             return
@@ -1024,6 +1025,7 @@ class OrthoProcessedIm(ProcessedIm):
 
         from matplotlib import cm
         import matplotlib.ticker as mticker
+        from tools import thermal_tools as tt
         if self.colormap in tt.LIST_CUSTOM_NAMES:
             all_cmaps = tt.get_all_custom_cmaps(self.n_colors)
             cmap = all_cmaps[self.colormap]
@@ -1143,6 +1145,7 @@ class LineMeas:
         self.data_roi = itbuffer[:, 2]
 
     def compute_highlights(self):
+        from tools import thermal_tools as tt
         self.tmax = np.amax(self.data_roi)
         self.tmin = np.amin(self.data_roi)
 

@@ -40,6 +40,7 @@ The app offers the following key features:
     - Advanced thermal image denoising options
 - Compositing
     - Sophisticated edge overlay capabilities
+    - Live Edge Fusion workshop with native RGB edges, cleanup filters, artistic blends and reusable recipes
     - Create customized composite images with infrared and color information superimposed
     - Manual and point-to-point RGB/infrared alignment with residual-error feedback
     - Optional calibration-based RGB lens correction during folder import
@@ -54,6 +55,29 @@ The app offers the following key features:
     - Upscaling for thermal images
 - ...
 
+
+### Edge Fusion workshop
+
+Open **Create edge mix** beside **Custom overlay** in the toolbar. It starts from
+the current Edge Mix parameters and thermal palette. Try **Clean architectural**
+for thin, noise-reduced outlines, **Bold outlines**, **Neon glow** (softened edges),
+**RGB overlay**, or **Subtle white**,
+then adjust the Thermal, Edges and Fusion tabs. The wheel zooms and dragging pans;
+the draggable centre divider compares thermal (left) with edge fusion (right).
+Toggle **Before / after** for an unobstructed result or **Thermal only** for the
+original thermal visualization. Comparison controls never affect the saved fusion.
+The legend sits in its own placeholder below the image, or to the left for vertical
+styles, and stays readable while zooming.
+
+**Match full RGB crop resolution** detects edges on every native RGB crop pixel and
+upscales the thermal visualization to match. This does not add temperature detail.
+RGB lens correction follows the folder import setting. The crop is loaded lazily
+in the background; importing a dataset does not generate extra full-size crops.
+
+**Save image…** exports PNG, JPEG or a visual colour TIFF. Select **Include temperature
+legend** to embed the chosen legend, and **Save reusable recipe** to write settings
+beside the image. **Load recipe…** reuses its styling on another image while retaining
+that image's temperature range. Radiometric TIFF exports elsewhere remain unchanged.
 
 <p align="center">
     <a href=""><img src="docs/screens/capture3.png" alt="Thermogram" border="0" style="width: 100%;"></a>

@@ -3281,6 +3281,7 @@ class DialogEdgeOptions(QtWidgets.QDialog):
         # set initial parameters
         self.parameters = parameters
         self.set_ini_param()
+        self.toggle_combo()
 
     def set_ini_param(self):
         # Set initial values for combo boxes if parameters are provided

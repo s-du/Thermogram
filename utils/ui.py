@@ -134,7 +134,13 @@ class ImageGraphicsView(QGraphicsView):
     def mark_content_changed(self):
         self._user_zoomed = False
         if self._auto_fit:
-            QTimer.singleShot(0, self.fit_scene)
+            QTimer.singleShot(0, self._fit_if_unzoomed)
+
+    def _fit_if_unzoomed(self):
+        # A wheel event may arrive after an automatic fit was queued. Never
+        # let that stale callback override the user's newly selected zoom.
+        if self._auto_fit and not self._user_zoomed:
+            self.fit_scene()
 
     def fit_scene(self):
         scene = self.scene()
@@ -152,12 +158,12 @@ class ImageGraphicsView(QGraphicsView):
     def showEvent(self, event):
         super().showEvent(event)
         if self._auto_fit and not self._user_zoomed:
-            QTimer.singleShot(0, self.fit_scene)
+            QTimer.singleShot(0, self._fit_if_unzoomed)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if self._auto_fit and not self._user_zoomed:
-            QTimer.singleShot(0, self.fit_scene)
+            QTimer.singleShot(0, self._fit_if_unzoomed)
 
     def wheelEvent(self, event):
         if self.scene() is None or self.scene().sceneRect().isNull():

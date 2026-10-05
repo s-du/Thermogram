@@ -222,7 +222,8 @@ BGR_COLORS = {
     'magenta': (255, 0, 255)
 }
 
-EDGE_METHODS = ['Canny', 'Canny-L2', 'SOBEL', 'Laplacian','Cross']
+# Numerical IDs are also used by alignment tools: fix the labels, not the IDs.
+EDGE_METHODS = ['Canny', 'Canny-L2', 'Laplacian', 'Sobel', 'Roberts cross']
 # Predefined Edge Styles
 PREDEFINED_EDGE_STYLES = {
     "Subtle White 1": {"method": 4, "color": "white", "bil": False, "blur": False, "blur_size": 3, "opacity": 1},
@@ -1286,8 +1287,32 @@ def match_rgb_custom_parameters_zoom(cv_img, drone_model):
 
 
 # LINES __________________________________________________
+def rgb_in_thermal_coordinates(img_object, rgb, undis=True):
+    """Map an aligned (undistorted) RGB crop back to raw IR when requested.
+
+    Stretching the crop to the distorted sensor raster moves edges away from
+    their temperatures. Invert the IR calibration instead, using precisely the
+    same output matrix and cropped ROI as CameraUndistorter's ``undis``.
+    """
+    if undis or getattr(img_object, 'is_ortho', False):
+        return rgb
+    height, width = img_object.raw_data.shape
+    camera = img_object.undistorder_ir
+    matrix = camera.camera_matrix_for_size(width, height)
+    new_matrix, (x, y, roi_width, roi_height) = cv2.getOptimalNewCameraMatrix(
+        matrix, camera.d, (width, height), 1, (width, height))
+    if roi_width <= 0 or roi_height <= 0:
+        raise ValueError('IR calibration produced an empty valid-pixel ROI')
+    yy, xx = np.indices((height, width), dtype=np.float32)
+    points = np.dstack((xx, yy)).reshape(-1, 1, 2)
+    mapped = cv2.undistortPoints(points, matrix, camera.d, P=new_matrix).reshape(height, width, 2)
+    map_x = ((mapped[:, :, 0] - x + .5) * rgb.shape[1] / roi_width - .5).astype(np.float32)
+    map_y = ((mapped[:, :, 1] - y + .5) * rgb.shape[0] / roi_height - .5).astype(np.float32)
+    return cv2.remap(rgb, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
 def add_lines_from_rgb(path_ir, cv_match_rgb_img, drone_model, mode=1, color='white', bilateral=True, blur=True,
-                       blur_size=3, opacity=0.7):
+                       blur_size=3, opacity=0.7, reference_size=None):
     """
     Adds edge lines extracted from an RGB image to a thermal IR image.
 
@@ -1320,104 +1345,29 @@ def add_lines_from_rgb(path_ir, cv_match_rgb_img, drone_model, mode=1, color='wh
             error(f"Error opening thermal image {path_ir}: {e}")
             raise FileOperationError(f"Could not open thermal image {path_ir}")
 
-        # --- Pre-process RGB image (optional blur) ---
-        processed_rgb_img = cv_match_rgb_img.copy()
-
-        # Actual rendered IR output size (this is the authoritative target for blending)
-        ir_width, ir_height = ir_img.size
-        output_ir_dim = (ir_width, ir_height)
-
-        # --- Resize RGB image to match thermal dimensions (if needed) ---
-        if hasattr(drone_model, 'dim_undis_ir'):
-            reference_dim = drone_model.dim_undis_ir
-            if reference_dim != output_ir_dim:
-                warning(
-                    f"IR output size ({output_ir_dim[0]}x{output_ir_dim[1]}) differs from "
-                    f"drone reference ({reference_dim[0]}x{reference_dim[1]}). "
-                    f"Using output size for edge overlay."
-                )
-            target_dim = output_ir_dim
-            if processed_rgb_img.shape[1] != target_dim[0] or processed_rgb_img.shape[0] != target_dim[1]:
-                info(
-                    f"Resizing RGB image from {processed_rgb_img.shape[1]}x{processed_rgb_img.shape[0]} to {target_dim[0]}x{target_dim[1]} for edge detection")
-                processed_rgb_img = cv2.resize(processed_rgb_img, target_dim, interpolation=cv2.INTER_AREA)
-        else:
-            warning("drone_model does not have 'dim_undis_ir' attribute. Using IR output dimensions for edge resize.")
-            target_dim = output_ir_dim
-            if processed_rgb_img.shape[1] != target_dim[0] or processed_rgb_img.shape[0] != target_dim[1]:
-                processed_rgb_img = cv2.resize(processed_rgb_img, target_dim, interpolation=cv2.INTER_AREA)
+        # Ordinary Edge Mix is defined at native IR resolution. Upscaled exports
+        # resize its mask rather than unexpectedly detecting finer RGB detail.
+        output_ir_dim = ir_img.size
+        target_dim = reference_size or output_ir_dim
+        processed_rgb_img = cv2.resize(cv_match_rgb_img, target_dim, interpolation=cv2.INTER_AREA)
 
         # 2) get edges from the resized RGB image
         edges_img = create_lines(processed_rgb_img, bil=bilateral, mode=mode)
-
         if blur:
              # Ensure blur_size is odd
             blur_size = blur_size if blur_size % 2 != 0 else blur_size + 1
-            info(f'Applying pre-blur to RGB image with kernel size {blur_size}')
+            info(f'Applying post-detection softening with kernel size {blur_size}')
             edges_img = cv2.GaussianBlur(edges_img, (blur_size, blur_size), 0)
 
-        # 3) create color mask for edges
-        # Convert edges_img (grayscale) to a 3-channel BGR image
-        edges_color_mask_bgr = cv2.cvtColor(edges_img, cv2.COLOR_GRAY2BGR)
-
-        # Get the BGR color tuple from the name
-        line_color_bgr = BGR_COLORS.get(color.lower(), (255, 255, 255)) # Default to white if color not found
-
-        # Create a boolean mask where edges are detected (non-zero pixels in original grayscale edges_img)
-        edge_mask = edges_img > 0
-
-        # Apply the color: Where edge_mask is True, set the color mask to line_color_bgr
-        edges_color_mask_bgr[edge_mask] = line_color_bgr
-        # Make non-edge areas black
-        edges_color_mask_bgr[~edge_mask] = [0, 0, 0]
-
-        # 4) Blending the layers
-        # Convert the thermal image PIL object (RGB) to RGBA NumPy array
-        ir_img_rgba = ir_img.convert('RGBA')
-        background_float = np.array(ir_img_rgba).astype(float)
-
-        # Convert our BGR color mask to RGBA NumPy array
-        # First, convert BGR to RGB for standard RGBA format
-        edges_color_mask_rgb = cv2.cvtColor(edges_color_mask_bgr, cv2.COLOR_BGR2RGB)
-        # Create an alpha channel based on the original edges_img (edges are opaque, others transparent)
-        # Use the blurred edges_img for smoother alpha transition if blur was applied
-        alpha_channel = edges_img.astype(np.uint8) # Alpha matches edge intensity (0-255)
-
-        # Merge RGB and alpha channel
-        edges_rgba = cv2.merge((edges_color_mask_rgb, alpha_channel))
-
-        # Convert resized edge overlay to float for blending
-        foreground_float = edges_rgba.astype(float)
-
-        # Final guard: blend_modes requires identical HxW between background and foreground
-        if foreground_float.shape[:2] != background_float.shape[:2]:
-            warning(
-                f"Edge overlay shape {foreground_float.shape[:2]} does not match IR background "
-                f"{background_float.shape[:2]}; resizing overlay to match IR output."
-            )
-            foreground_float = cv2.resize(
-                foreground_float,
-                (background_float.shape[1], background_float.shape[0]),
-                interpolation=cv2.INTER_AREA,
-            )
-
-        # --- Blending logic using blend_modes library ---
-        blend_opacity = max(0.0, min(1.0, opacity))
-
-        # Dodge works well for adding light details, Multiply for dark.
-        # Let's stick to the original logic based on color name.
-        if color.lower() != 'black':
-             blended_float = normal(background_float, foreground_float, blend_opacity)
-        else:
-             blended_float = multiply(background_float, foreground_float, blend_opacity)
-
-        # --- Post-blending ---
-        # Clip values and convert back to uint8
-        blended_float = np.clip(blended_float, 0, 255)
-        blended_uint8 = blended_float.astype(np.uint8)
-
-        # Convert final RGBA numpy array back to PIL Image (RGB)
-        final_image = Image.fromarray(blended_uint8, 'RGBA').convert('RGB')
+        if target_dim != output_ir_dim:
+            edges_img = cv2.resize(edges_img, output_ir_dim, interpolation=cv2.INTER_LINEAR)
+        from .edge_fusion import EdgeFusionSettings, blend_edges
+        settings = EdgeFusionSettings(color=color.lower(), opacity=opacity)
+        base = cv2.cvtColor(np.asarray(ir_img), cv2.COLOR_RGB2BGR)
+        # Constant-colour fusion does not need the RGB pixel values; avoid a
+        # second large resized RGB buffer and float64 RGBA copies.
+        blended = blend_edges(base, edges_img, base, settings)
+        final_image = Image.fromarray(cv2.cvtColor(blended, cv2.COLOR_BGR2RGB))
 
         debug(f"Edges overlaid with color {color}, opacity {opacity}, mode {mode}")
         return final_image
@@ -1444,7 +1394,7 @@ def create_lines(cv_img, bil=True, mode=1): # Added mode parameter
     Args:
         cv_img (numpy.ndarray): Input image (OpenCV format, assumed BGR or Grayscale).
         bil (bool): Apply bilateral filter before edge detection. Defaults to True.
-        mode (int): Edge detection mode (0 for Canny, 1 for Laplacian). Defaults to 1.
+        mode (int): 0 Canny, 1 Canny-L2, 2 Laplacian, 3 Sobel, 4 Roberts cross.
 
     Returns:
         numpy.ndarray: Grayscale image containing detected edges (0-255).
@@ -1568,6 +1518,16 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
         im = img_object.raw_data
     exif = img_object.exif
 
+    if export_tif:
+        # Skip all visual processing; TIFF contains the original float values.
+        dest_path_tif = os.path.splitext(dest_path)[0] + '.tiff'
+        Image.fromarray(im).save(dest_path_tif)
+        source = getattr(img_object, 'rgb_path_original', '') or getattr(img_object, 'path', '')
+        if source and os.path.isfile(source):
+            subprocess.run([res.find('exiftool/exiftool.exe'), '-overwrite_original',
+                            '-TagsFromFile', source, dest_path_tif])
+        return
+
     defaults = {
         "tmin": img_object.tmin_shown,
         "tmax": img_object.tmax_shown,
@@ -1600,11 +1560,7 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
     thermal_normalized = (im - tmin) / (tmax - tmin)
 
     # get colormap
-    if colormap in LIST_CUSTOM_NAMES:
-        all_cmaps = get_all_custom_cmaps(n_colors)
-        custom_cmap = all_cmaps[colormap]
-    else:
-        custom_cmap = cm.get_cmap(colormap, n_colors)
+    custom_cmap = _legend_colormap({'colormap': colormap, 'n_colors': n_colors}).copy()
     if col_high != 'c':
         custom_cmap.set_over(col_high)
     if col_low != 'c':
@@ -1622,15 +1578,7 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
         img_thermal = img_thermal.resize((new_width, new_height),
                                          Image.LANCZOS)  # Use LANCZOS interpolation for high-quality upscaling
 
-    if export_tif:
-        dest_path_tif = dest_path[:-4] + '.tiff'
-        img_thermal_tiff = Image.fromarray(im)  # export as 32bit array (floating point)
-        img_thermal_tiff.save(dest_path_tif)
-        # adding exif
-        subprocess.run(["resources/exiftool/exiftool.exe", "-overwrite_original", "-TagsFromFile", img_object.rgb_path_original, dest_path_tif])
-
-
-    elif post_process == 'none':
+    if post_process == 'none':
         if dest_path.endswith('JPG'):
             img_thermal.save(dest_path, exif=exif, quality=99)
         elif dest_path.endswith('PNG'):
@@ -1771,13 +1719,14 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
     # check if edges need to be added (parameter 'edge' is a boolean)
     if edges:
         ed_met, ed_col, ed_bil, ed_blur, ed_bl_sz, ed_op = edge_params
-        drone_model_name = get_drone_model_from_exif(exif)
-        drone_model = DroneModel(drone_model_name)
+        drone_model = img_object.drone_model
         cv_match_rgb_img = cv_read_all_path(full_rgb_crop_path(img_object))
+        cv_match_rgb_img = rgb_in_thermal_coordinates(img_object, cv_match_rgb_img, undis=undis)
 
         # Use the extracted mode directly
         edged_image = add_lines_from_rgb(dest_path, cv_match_rgb_img, drone_model, mode=ed_met, color=ed_col,
-                                         bilateral=ed_bil, blur=ed_blur, blur_size=ed_bl_sz, opacity=ed_op)
+                                         bilateral=ed_bil, blur=ed_blur, blur_size=ed_bl_sz, opacity=ed_op,
+                                         reference_size=(im.shape[1], im.shape[0]))
 
         if exif is None:
             if dest_path.endswith('JPG'):

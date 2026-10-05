@@ -313,6 +313,7 @@
    <addaction name="actionLine_meas"/>
    <addaction name="separator"/>
    <addaction name="actionCompose"/>
+   <addaction name="actionCreate_edge_mix"/>
    <addaction name="action3D_temperature"/>
    <addaction name="actionFind_maxima"/>
    <addaction name="actionDetect_object"/>
@@ -1475,6 +1476,17 @@
    </property>
    <property name="toolTip">
     <string>Create a custom overlay image</string>
+   </property>
+  </action>
+  <action name="actionCreate_edge_mix">
+   <property name="enabled">
+    <bool>false</bool>
+   </property>
+   <property name="text">
+    <string>Create edge mix</string>
+   </property>
+   <property name="toolTip">
+    <string>Open the live RGB/thermal Edge Fusion workshop</string>
    </property>
   </action>
   <action name="action3D_temperature">

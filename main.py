@@ -659,6 +659,7 @@ class DroneIrWindow(QMainWindow):
             self.actionFind_maxima.triggered.connect(self.find_maxima)
             self.actionDetect_object.triggered.connect(self.detect_object)
             self.actionCompose.triggered.connect(self.compose_pic)
+            self.actionCreate_edge_mix.triggered.connect(self.create_edge_mix)
 
             # Export action
             self.actionSave_Image.triggered.connect(self.save_image)
@@ -2355,6 +2356,7 @@ class DroneIrWindow(QMainWindow):
             self.checkBox_edges.setEnabled(True)
             self.pushButton_edge_options.setEnabled(True)
             self.actionCompose.setEnabled(True)
+            self.actionCreate_edge_mix.setEnabled(True)
             self.pushButton_match.setEnabled(not self.is_ortho_mode)
             self.tab_2.setEnabled(True)
             self.actionDetect_object.setEnabled(True)
@@ -2906,6 +2908,7 @@ class DroneIrWindow(QMainWindow):
         self.actionCreate_Report.setEnabled(False)
         self.actionSave_Image.setEnabled(False)
         self.actionCompose.setEnabled(False)
+        self.actionCreate_edge_mix.setEnabled(False)
         self.actionDetect_object.setEnabled(False)
         self.actionHand_selector.setEnabled(False)
         self.actionGlobal_refl_adjust.setEnabled(False)
@@ -3089,6 +3092,20 @@ class DroneIrWindow(QMainWindow):
         else:
             self.work_image.nb_custom_imgs -= 1
 
+    def create_edge_mix(self):
+        """Create and save a visual fusion without changing dataset processing."""
+        if self.work_image is None or not self.has_rgb:
+            return
+        from edge_fusion_dialog import EdgeFusionDialog
+        edge_params = [self.edge_method, self.edge_color, self.edge_bil, self.edge_blur,
+                       self.edge_blur_size, self.edge_opacity]
+        dialog = EdgeFusionDialog(self.work_image, edge_params, self,
+                                  include_legend=self.checkBox_legend.isChecked(),
+                                  legend_type=self._current_legend_type(), temp_unit=self.temp_unit)
+        if dialog.exec() and dialog.saved_path:
+            self.statusbar.showMessage(f"Edge mix saved: {dialog.saved_path}", 10000)
+        dialog.deleteLater()
+
     # EDGE OVERLAY _______________________________________________________________
     def activate_edges(self):
         if self.checkBox_edges.isChecked():
@@ -3112,14 +3129,6 @@ class DroneIrWindow(QMainWindow):
         # lauch dialog
         edge_params = [self.edge_method, self.edge_color, self.edge_bil, self.edge_blur, self.edge_blur_size,
                        self.edge_opacity]
-        parameters = {
-            'method': edge_params[0],
-            'color': edge_params[1],
-            'blur_size': edge_params[3],
-            # Assuming edge_blur simply enables/disables the blur size combo box and not a value
-            'slider_value': edge_params[4]  # Assuming you have a slider for opacity or similar
-        }
-
         dialog = dia.DialogEdgeOptions(edge_params)
         if dialog.exec():
 
@@ -3695,6 +3704,7 @@ class DroneIrWindow(QMainWindow):
         add_icon(res.find('img/svg_icons/point.svg'), self.actionSpot_meas)
         add_icon(res.find('img/svg_icons/line.svg'), self.actionLine_meas)
         add_icon(res.find('img/svg_icons/compare.svg'), self.actionCompose)
+        add_icon(res.find('img/svg_icons/edge_mix.svg'), self.actionCreate_edge_mix)
         add_icon(res.find('img/svg_icons/3d.svg'), self.action3D_temperature)
         add_icon(res.find('img/svg_icons/maxima.svg'), self.actionFind_maxima)
         add_icon(res.find('img/svg_icons/robot.svg'), self.actionDetect_object)
