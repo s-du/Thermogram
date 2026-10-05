@@ -56,6 +56,20 @@ The app offers the following key features:
 - ...
 
 
+### Picture navigation
+
+The **Pictures** dock on the left combines the filename selector and previous/next
+arrows with a resizable thumbnail grid. Click a picture to open it. Use Ctrl/Shift
+or drag a selection rectangle to select several pictures; gold badges show the
+number of spot, line and area annotations. The current picture is marked **Viewing**.
+
+Right-click the selection and choose **Batch export…**, or use **Export selection…**,
+to open the export dialog with those pictures preselected. The toolbar batch export
+still selects all pictures by default. Thumbnails load on demand in the background
+with a bounded cache, without reading thermal data or creating full-size RGB crops.
+Use the size slider to adjust the grid, and **Views → Picture navigation** to restore
+the dock if it has been closed.
+
 ### Edge Fusion workshop
 
 Open **Create edge mix** beside **Custom overlay** in the toolbar. It starts from

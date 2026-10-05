@@ -3174,7 +3174,7 @@ class DialogBatchExport(QtWidgets.QDialog):
     """
 
     def __init__(self, img_list, default_folder, parameters_style, parameters_temp, parameters_radiometric,
-                 parent=None, rgb_undistort_default=False):
+                 parent=None, rgb_undistort_default=False, preselect_indices=None):
         super().__init__(parent)
         basepath = os.path.dirname(__file__)
         basename = 'export_dialog'
@@ -3194,7 +3194,9 @@ class DialogBatchExport(QtWidgets.QDialog):
         # Enable multi-selection mode (Shift+Click, Ctrl+Click supported)
         self.listView.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
 
-        self.populate_list_view()
+        self.populate_list_view(preselect_indices)
+        self.listView.selectionModel().selectionChanged.connect(self._update_export_selection)
+        self._update_export_selection()
 
         # Button actions
         self.buttonBox.accepted.connect(self.accept)
@@ -3209,23 +3211,42 @@ class DialogBatchExport(QtWidgets.QDialog):
         # Browse folder button
         self.pushButton.clicked.connect(self.browse_folder)
 
-    def populate_list_view(self):
+    def populate_list_view(self, preselect_indices=None):
         """
-        Populate the ListView with the image list and pre-select all items.
+        Populate pictures; retain global row indices even for a partial selection.
         """
         for img_name in self.img_list:
             item = QtGui.QStandardItem(img_name)
+            item.setEditable(False)
             self.list_model.appendRow(item)
 
-        # Pre-select all items by default
-        self.listView.selectAll()
+        if preselect_indices is None:
+            self.listView.selectAll()
+        else:
+            selection = self.listView.selectionModel()
+            valid_rows = sorted({row for row in preselect_indices if 0 <= row < len(self.img_list)})
+            for row in valid_rows:
+                selection.select(self.list_model.index(row, 0), QtCore.QItemSelectionModel.SelectionFlag.Select)
+            if valid_rows:
+                index = self.list_model.index(valid_rows[0], 0)
+                selection.setCurrentIndex(index, QtCore.QItemSelectionModel.SelectionFlag.NoUpdate)
+                self.listView.scrollTo(index)
 
     def get_selected_indices(self):
         """
         Get indices of selected images.
         """
         selected_indexes = self.listView.selectedIndexes()
-        return [index.row() for index in selected_indexes]
+        return sorted(index.row() for index in selected_indexes)
+
+    def _update_export_selection(self, *_):
+        count = len(self.get_selected_indices())
+        self.setWindowTitle(f'Batch export — {count} pictures selected')
+        self.buttonBox.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setEnabled(count > 0)
+
+    def accept(self):
+        if self.get_selected_indices():
+            super().accept()
 
     def browse_folder(self):
         """

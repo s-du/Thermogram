@@ -46,6 +46,7 @@ from utils.config import config, thermal_config
 from utils.logger import info, error, debug, warning
 from utils.exceptions import ThermogramError, FileOperationError
 from utils.ui import apply_application_font
+from utils.picture_navigation import PictureNavigationWidget
 
 
 _TIMING_ENABLED = str(os.environ.get("THERMOGRAM_TIMING", "")).strip().lower() in {"1", "true", "yes", "on"}
@@ -286,6 +287,7 @@ class DroneIrWindow(QMainWindow):
             self._rearrange_docks()
             self._enable_scroll_for_docks()
             self._setup_ortho_action()
+            self._setup_picture_navigation()
 
             # Set up range slider
             self.range_slider = wid.QRangeSlider(tt.COLORMAPS[0])
@@ -341,6 +343,57 @@ class DroneIrWindow(QMainWindow):
         except Exception as e:
             error(f"Failed to initialize UI components: {str(e)}")
             raise ThermogramError("Failed to initialize UI components") from e
+
+    def _setup_picture_navigation(self) -> None:
+        """Move picture controls into a resizable, hideable left navigation dock."""
+        self.picture_navigation = PictureNavigationWidget(self)
+        self.navigation_dock = QDockWidget('Pictures', self)
+        self.navigation_dock.setObjectName('pictureNavigationDock')
+        self.navigation_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea |
+                                             Qt.DockWidgetArea.RightDockWidgetArea)
+        self.navigation_dock.setWidget(self.picture_navigation)
+        self.navigation_dock.setMinimumWidth(250)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.navigation_dock)
+
+        # Reuse the existing controls and their connections; do not duplicate
+        # navigation state or leave an empty header over the central viewer.
+        self.verticalLayout_3.removeItem(self.horizontalLayout_8)
+        self.horizontalLayout_8.setParent(None)
+        self.picture_navigation.content_layout.insertLayout(0, self.horizontalLayout_8)
+        for button, tooltip in ((self.pushButton_left, 'Previous picture'),
+                                (self.pushButton_right, 'Next picture')):
+            button.setFixedSize(32, 32)
+            button.setToolTip(tooltip)
+        self.comboBox_img.setMaximumWidth(16777215)
+        self.comboBox_img.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.comboBox_img.setToolTip('Go to a picture by filename')
+        self.comboBox_img.setModel(self.picture_navigation.model)
+        self.comboBox_img.setIconSize(QSize(40, 30))
+        self.picture_navigation.openPicture.connect(self._open_navigation_picture)
+        self.picture_navigation.exportSelection.connect(
+            lambda rows: self.batch_export(preselect_indices=rows))
+        action = self.navigation_dock.toggleViewAction()
+        action.setText('Picture navigation')
+        self.menuview.addAction(action)
+
+    def _populate_picture_navigation(self):
+        with QSignalBlocker(self.comboBox_img):
+            self.picture_navigation.set_images(self.images, self.ir_imgs,
+                                                export_enabled=not self.is_ortho_mode)
+            if self.images:
+                self.comboBox_img.setCurrentIndex(self.active_image)
+                self.picture_navigation.set_active(self.active_image)
+        self.pushButton_left.setEnabled(bool(self.images) and self.active_image > 0)
+        self.pushButton_right.setEnabled(bool(self.images) and self.active_image < len(self.images) - 1)
+
+    def _open_navigation_picture(self, row):
+        if not 0 <= row < len(self.images) or row == self.active_image:
+            return
+        self.comboBox_img.setCurrentIndex(row)
+
+    def _refresh_navigation_annotations(self):
+        if hasattr(self, 'picture_navigation'):
+            self.picture_navigation.model.refresh_annotations(self.active_image)
 
     def _setup_ortho_action(self) -> None:
         """Create and place orthomosaic loading action in File menu/toolbar."""
@@ -1269,6 +1322,7 @@ class DroneIrWindow(QMainWindow):
 
         # add annotation to the image annotation list
         self.work_image.meas_rect_list.append(new_rect_annot)
+        self._refresh_navigation_annotations()
 
         rect_cat = self.model.findItems(RECT_MEAS_NAME)
         add_item_in_tree(rect_cat[0], desc)
@@ -1308,6 +1362,7 @@ class DroneIrWindow(QMainWindow):
 
         # add annotation to the image annotation list
         self.work_image.meas_line_list.append(new_line_annot)
+        self._refresh_navigation_annotations()
 
         line_cat = self.model.findItems(LINE_MEAS_NAME)
         add_item_in_tree(line_cat[0], desc)
@@ -1338,6 +1393,7 @@ class DroneIrWindow(QMainWindow):
 
         # add annotation to the image annotation list
         self.work_image.meas_point_list.append(new_pt_annot)
+        self._refresh_navigation_annotations()
 
         point_cat = self.model.findItems(POINT_MEAS_NAME)
         add_item_in_tree(point_cat[0], desc)
@@ -1386,6 +1442,7 @@ class DroneIrWindow(QMainWindow):
 
     def retrace_items(self):
         self.viewer.clean_scene()
+        self._refresh_navigation_annotations()
 
         # Tree operations
         self.model = QStandardItemModel()
@@ -2123,12 +2180,7 @@ class DroneIrWindow(QMainWindow):
         self.range_slider.setUpperValue(self.display_temp(tmax_shown) * 100)
 
         self.update_combo_view()
-        self.comboBox_img.clear()
-        icon = QIcon()
-        pixmap = QPixmap(rgb_path)
-        if not pixmap.isNull():
-            icon = QIcon(pixmap.scaled(64, 48, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-        self.comboBox_img.addItem(icon, os.path.basename(thermal_path))
+        self._populate_picture_navigation()
         self.comboBox_view.setCurrentIndex(0)
         self.load_folder_phase2(skip_update_list=True)
         self.update_img_preview(refresh_dual=True)
@@ -2321,7 +2373,8 @@ class DroneIrWindow(QMainWindow):
 
         #   image navigation
         self.dockWidget.setEnabled(True)
-        self.pushButton_right.setEnabled(True)
+        self.pushButton_right.setEnabled(self.active_image < len(self.images) - 1)
+        self.pushButton_left.setEnabled(self.active_image > 0)
         self.comboBox_view.setEnabled(True)
         self.comboBox_img.setEnabled(True)
 
@@ -2487,18 +2540,7 @@ class DroneIrWindow(QMainWindow):
             self.lineEdit_max_temp.setText(str(round(self.display_temp(tmax_shown), 2)))
 
             self.update_img_preview()
-            self.comboBox_img.clear()
-            self.comboBox_img.setIconSize(QSize(64, 48))
-            for i, img_name in enumerate(self.ir_imgs):
-                icon = QIcon()
-                try:
-                    pixmap = QPixmap(str(self.list_ir_paths[i]))
-                    if not pixmap.isNull():
-                        icon = QIcon(pixmap.scaled(64, 48, Qt.AspectRatioMode.KeepAspectRatio,
-                                                   Qt.TransformationMode.SmoothTransformation))
-                except Exception:
-                    pass
-                self.comboBox_img.addItem(icon, img_name)
+            self._populate_picture_navigation()
 
             # Final progress
             self.update_progress(nb=100, text="Status: You can now process thermal images!")
@@ -2716,9 +2758,11 @@ class DroneIrWindow(QMainWindow):
             error(f"Failed to save image: {str(e)}")
             raise ThermogramError(f"Failed to save image: {str(e)}") from e
 
-    def batch_export(self):
-        """Batch export all thermal images with current settings."""
+    def batch_export(self, checked=False, *, preselect_indices=None):
+        """Open batch export for all pictures, or preselect the navigation selection."""
         try:
+            if not self.images or self.work_image is None or self.is_ortho_mode:
+                return
             # Get all processing parameters from current image
             self.colormap, self.n_colors, self.user_lim_col_high, self.user_lim_col_low, self.post_process = self.work_image.get_colormap_data()
             tmin, tmax, tmin_shown, tmax_shown = self.work_image.get_temp_data()
@@ -2741,7 +2785,7 @@ class DroneIrWindow(QMainWindow):
                                                self.work_image,
                                                "correct_rgb_distortion",
                                                False,
-                                           ))
+                                           ), preselect_indices=preselect_indices)
 
             if dialog.exec():
                 # Get selected images indices
@@ -2826,6 +2870,7 @@ class DroneIrWindow(QMainWindow):
         # Reset internal state and tree view
         self.initialize_variables()
         self.initialize_tree_view()
+        self._populate_picture_navigation()
 
         # Clean graphics scene
         self.viewer.clean_complete()
@@ -3399,6 +3444,8 @@ class DroneIrWindow(QMainWindow):
             if self.comboBox_img.currentIndex() != self.active_image:
                 with QSignalBlocker(self.comboBox_img):
                     self.comboBox_img.setCurrentIndex(self.active_image)
+
+        self.picture_navigation.set_active(self.active_image)
 
         # remove all measurements and annotations and get new data
         self.switch_image_data()
