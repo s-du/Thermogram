@@ -95,9 +95,11 @@ RECT_MEAS_NAME = config.RECT_MEAS_NAME
 POINT_MEAS_NAME = config.POINT_MEAS_NAME
 LINE_MEAS_NAME = config.LINE_MEAS_NAME
 POLYLINE_MEAS_NAME = config.POLYLINE_MEAS_NAME
+POLYGON_MEAS_NAME = config.POLYGON_MEAS_NAME
 MEASUREMENT_FIELDS = {
     RECT_MEAS_NAME: 'meas_rect_list', POINT_MEAS_NAME: 'meas_point_list',
     LINE_MEAS_NAME: 'meas_line_list', POLYLINE_MEAS_NAME: 'meas_polyline_list',
+    POLYGON_MEAS_NAME: 'meas_polygon_list',
 }
 
 VIEWS = config.VIEWS
@@ -320,6 +322,7 @@ class DroneIrWindow(QMainWindow):
             self._enable_scroll_for_docks()
             self._setup_ortho_action()
             self._setup_picture_navigation()
+            self._setup_polygon_action()
             self._setup_analytics_action()
 
             # Set up range slider
@@ -352,18 +355,26 @@ class DroneIrWindow(QMainWindow):
             ag.addAction(self.actionSpot_meas)
             ag.addAction(self.actionLine_meas)
             ag.addAction(self.actionPolyline_meas)
+            ag.addAction(self.actionPolygon_meas)
             self.pushButton_delete_polylines = QPushButton(self)
             self.pushButton_delete_polylines.setFixedSize(32, 32)
             self.pushButton_delete_polylines.setIconSize(QSize(22, 22))
             self.pushButton_delete_polylines.setToolTip('Delete all polyline measurements')
             self.pushButton_delete_polylines.setEnabled(False)
             self.horizontalLayout_16.addWidget(self.pushButton_delete_polylines)
+            self.pushButton_delete_polygons = QPushButton(self)
+            self.pushButton_delete_polygons.setObjectName('pushButton_delete_polygons')
+            self.pushButton_delete_polygons.setFixedSize(32, 32)
+            self.pushButton_delete_polygons.setIconSize(QSize(22, 22))
+            self.pushButton_delete_polygons.setToolTip('Delete all polygon measurements')
+            self.pushButton_delete_polygons.setEnabled(False)
+            self.horizontalLayout_16.addWidget(self.pushButton_delete_polygons)
             self.pushButton_hide_markers = QPushButton(self)
             self.pushButton_hide_markers.setObjectName('pushButton_hide_markers')
             self.pushButton_hide_markers.setFixedSize(32, 32)
             self.pushButton_hide_markers.setIconSize(QSize(22, 22))
             self.pushButton_hide_markers.setCheckable(True)
-            self.pushButton_hide_markers.setToolTip('Hide all temperature markers (keep measurement shapes and polyline vertices)')
+            self.pushButton_hide_markers.setToolTip('Hide all temperature markers (keep measurement shapes and vertices)')
             self.pushButton_hide_markers.setAccessibleName('Hide all temperature markers')
             self.pushButton_hide_markers.setEnabled(False)
             self.horizontalLayout_16.insertWidget(1, self.pushButton_hide_markers)
@@ -444,6 +455,15 @@ class DroneIrWindow(QMainWindow):
         if hasattr(self, 'picture_navigation'):
             self.picture_navigation.model.refresh_annotations(self.active_image)
 
+    def _setup_polygon_action(self):
+        self.actionPolygon_meas = QAction('Polygon meas.', self)
+        self.actionPolygon_meas.setObjectName('actionPolygon_meas')
+        self.actionPolygon_meas.setCheckable(True)
+        self.actionPolygon_meas.setEnabled(False)
+        self.actionPolygon_meas.setToolTip('Measure a polygon area: left-click vertices, right-click to close')
+        actions = self.toolBar.actions()
+        self.toolBar.insertAction(actions[actions.index(self.actionPolyline_meas) + 1], self.actionPolygon_meas)
+
     def _setup_analytics_action(self):
         self.actionAnalytics = QAction('Analytics', self)
         self.actionAnalytics.setObjectName('actionAnalytics')
@@ -452,8 +472,8 @@ class DroneIrWindow(QMainWindow):
         # Keep the measurement tools together, without joining their exclusive
         # drawing-mode action group. Analytics also works in RGB/dual views.
         actions = self.toolBar.actions()
-        after_polyline = actions[actions.index(self.actionPolyline_meas) + 1]
-        self.toolBar.insertAction(after_polyline, self.actionAnalytics)
+        after_measurements = actions[actions.index(self.actionPolygon_meas) + 1]
+        self.toolBar.insertAction(after_measurements, self.actionAnalytics)
 
     @analysis_tool_status('Analytics')
     def show_analytics(self, _checked=False):
@@ -814,6 +834,7 @@ class DroneIrWindow(QMainWindow):
             self.actionSpot_meas.triggered.connect(self.point_meas)
             self.actionLine_meas.triggered.connect(self.line_meas)
             self.actionPolyline_meas.triggered.connect(self.polyline_meas)
+            self.actionPolygon_meas.triggered.connect(self.polygon_meas)
             self.actionAnalytics.triggered.connect(self.show_analytics)
             self.actionHand_selector.triggered.connect(self.hand_pan)
             self.action3D_temperature.triggered.connect(self.show_viz_threed)
@@ -841,6 +862,7 @@ class DroneIrWindow(QMainWindow):
             self.viewer.endDrawing_point_meas.connect(self.add_point_meas)
             self.viewer.endDrawing_line_meas.connect(self.add_line_meas)
             self.viewer.endDrawing_polyline_meas.connect(self.add_polyline_meas)
+            self.viewer.endDrawing_polygon_meas.connect(self.add_polygon_meas)
             self.viewer.toolHint.connect(lambda text: self.update_progress(text=text))
             self.viewer.toolCancelled.connect(self.hand_pan)
             self.viewer.annotationClicked.connect(self.select_annotation)
@@ -857,6 +879,7 @@ class DroneIrWindow(QMainWindow):
             self.pushButton_delete_points.clicked.connect(lambda: self.remove_annotations('point'))
             self.pushButton_delete_lines.clicked.connect(lambda: self.remove_annotations('line'))
             self.pushButton_delete_polylines.clicked.connect(lambda: self.remove_annotations('polyline'))
+            self.pushButton_delete_polygons.clicked.connect(lambda: self.remove_annotations('polygon'))
             self.pushButton_delete_area.clicked.connect(lambda: self.remove_annotations('area'))
             self.pushButton_reset_range.clicked.connect(self.reset_temp_range)
             self.pushButton_heatflow.clicked.connect(self.viz_heatflow)
@@ -1418,17 +1441,23 @@ class DroneIrWindow(QMainWindow):
             had_rgb = annotation.has_rgb
             saved_roi = annotation.roi_rgb
             annotation.has_rgb = False
-            roi_ir, _ = annotation.compute_data(coords, image.raw_data_undis, '', pixels)
-            annotation.has_rgb = had_rgb
-            annotation.roi_rgb = saved_roi
+            try:
+                roi_ir, _ = annotation.compute_data(coords, image.raw_data_undis, '', pixels)
+            finally:
+                annotation.has_rgb = had_rgb
+                annotation.roi_rgb = saved_roi
         if roi_ir is None or not roi_ir.size:
             return
         ir_shape = ir_shape or pixels.shape[:2]
-        dialog = (dia.Meas3dDialog(annotation, temp_unit=self.temp_unit) if self.has_rgb else
+        polygon = isinstance(annotation, tt.PolygonMeas)
+        dialog = (dia.Meas3dDialog(annotation, temp_unit=self.temp_unit) if self.has_rgb or polygon else
                   dia.Meas3dDialog_simple(annotation, temp_unit=self.temp_unit))
+        if polygon:
+            dialog.setWindowTitle('Polygon Area Measurement')
         if self.has_rgb:
             key = tt.rgb_cache_key(image)
-            key = (key, tuple((point.x(), point.y()) for point in coords), tuple(ir_shape))
+            key_points = annotation.vertices if polygon else coords
+            key = (key, tuple((point.x(), point.y()) for point in key_points), tuple(ir_shape))
             thermal = wid.DualViewer._load_display_pixmap(roi_ir)
             status = QLabel('Preparing native-resolution RGB area…', dialog)
             dialog.verticalLayout.addWidget(status)
@@ -1436,7 +1465,8 @@ class DroneIrWindow(QMainWindow):
             blank.fill(self.palette().window().color())
             dialog.dual_view.load_images_from_pixmaps(blank, thermal)
             def apply_roi(rgb):
-                if image not in self.images or annotation not in image.meas_rect_list:
+                field = 'meas_polygon_list' if polygon else 'meas_rect_list'
+                if image not in self.images or annotation not in getattr(image, field, []):
                     return
                 annotation.roi_rgb = rgb
                 annotation._rgb_roi_key = key
@@ -1450,9 +1480,12 @@ class DroneIrWindow(QMainWindow):
                 apply_roi(cached)
             else:
                 snapshot = copy.copy(image)
+                area_snapshot = copy.copy(annotation)
                 points = [(point.x(), point.y()) for point in coords]
                 def prepare_roi():
                     rgb = tt.full_rgb_crop(snapshot)
+                    if polygon:
+                        return area_snapshot.crop_pixels(rgb, (ir_shape[1], ir_shape[0]))
                     height, width = rgb.shape[:2]
                     first, last = [QPointF(x * width / ir_shape[1], y * height / ir_shape[0]) for x, y in points]
                     x1, y1, x2, y2 = tt.RectMeas._normalized_clipped_rect(first, last, width, height)
@@ -1478,6 +1511,12 @@ class DroneIrWindow(QMainWindow):
                     self._area_jobs.discard(runner)
                     runner.deleteLater()
                 runner.submit(prepare_roi, finished, failed)
+        elif polygon:
+            thermal = wid.DualViewer._load_display_pixmap(roi_ir)
+            blank = QPixmap(thermal.size())
+            blank.fill(self.palette().window().color())
+            dialog.dual_view.load_images_from_pixmaps(blank, thermal)
+            dialog.verticalLayout.addWidget(QLabel('IR-only capture — no RGB image is available', dialog))
         dialog.surface_from_image_matplot(image.colormap, image.n_colors,
                                           image.user_lim_col_low, image.user_lim_col_high)
         dialog.exec()
@@ -1546,6 +1585,37 @@ class DroneIrWindow(QMainWindow):
                                             temp_unit=self.temp_unit, parent=self)
         dialog.exec()
 
+    def add_polygon_meas(self, path_item, vertices):
+        try:
+            annotation = tt.PolygonMeas(path_item, vertices)
+            pixels = self._preview_buffer
+            if pixels is None:
+                pixels = tt.cv_read_all_path(self.dest_path_post)
+            annotation.has_rgb = False
+            roi_ir, _ = annotation.compute_data(annotation.get_coord_from_item(path_item),
+                                                 self.work_image.raw_data_undis, '', pixels)
+            annotation.has_rgb = self.has_rgb
+            annotation.compute_highlights(temp_unit=self.temp_unit)
+            annotation.create_items(temp_unit=self.temp_unit)
+        except ValueError as exc:
+            if path_item.scene() is self.viewer.scene():
+                self.viewer.scene().removeItem(path_item)
+            self.hand_pan()
+            QMessageBox.warning(self, 'Invalid polygon', str(exc))
+            return
+        self.work_image.nb_meas_polygon = getattr(self.work_image, 'nb_meas_polygon', 0) + 1
+        annotation.name = f'polygon_measure_{self.work_image.nb_meas_polygon}'
+        if not hasattr(self.work_image, 'meas_polygon_list'):
+            self.work_image.meas_polygon_list = []
+        self.work_image.meas_polygon_list.append(annotation)
+        for item in [annotation.main_item, *annotation.ellipse_items, *annotation.text_items]:
+            if item.scene() is not self.viewer.scene():
+                self.viewer.add_item_from_annot(item)
+        self._refresh_navigation_annotations()
+        self._append_measurement_to_tree(self.model.findItems(POLYGON_MEAS_NAME)[0], annotation)
+        self.hand_pan()
+        self._show_rectangle_measurement(annotation, roi_ir, pixels.shape[:2])
+
     def add_point_meas(self, qpointf):
         # create annotation (object)
         new_pt_annot = tt.PointMeas(qpointf)
@@ -1603,6 +1673,10 @@ class DroneIrWindow(QMainWindow):
         if self.actionPolyline_meas.isChecked():
             self.viewer.set_measurement_mode('polyline')
 
+    def polygon_meas(self):
+        if self.actionPolygon_meas.isChecked():
+            self.viewer.set_measurement_mode('polygon')
+
     def remove_annotations(self, type):
         if type == 'point':
             self.images[self.active_image].meas_point_list = []
@@ -1612,6 +1686,8 @@ class DroneIrWindow(QMainWindow):
             self.images[self.active_image].meas_rect_list = []
         elif type == 'polyline':
             self.images[self.active_image].meas_polyline_list = []
+        elif type == 'polygon':
+            self.images[self.active_image].meas_polygon_list = []
 
         self.retrace_items()
 
@@ -1729,7 +1805,7 @@ class DroneIrWindow(QMainWindow):
         self.viewer.temperature_markers_hidden = hidden
         self.viewer.apply_annotation_visibility()
         self.pushButton_hide_markers.setToolTip('Show all temperature markers' if hidden else
-                                               'Hide all temperature markers (keep measurement shapes and polyline vertices)')
+                                               'Hide all temperature markers (keep measurement shapes and vertices)')
 
     def refresh_measurements_from_raw_data(self):
         """Recompute all measurement values/items from current raw thermal data."""
@@ -1769,6 +1845,10 @@ class DroneIrWindow(QMainWindow):
             polyline.compute_data(raw_data)
             polyline.compute_highlights()
             polyline.create_items(temp_unit=self.temp_unit)
+        for polygon in getattr(self.work_image, 'meas_polygon_list', []):
+            polygon.compute_temp_data(polygon.get_coord_from_item(polygon.main_item), raw_data)
+            polygon.compute_highlights(temp_unit=self.temp_unit)
+            polygon.create_items(temp_unit=self.temp_unit)
         self.work_image._measurement_data_dirty = False
 
     def change_meas_color(self):
@@ -1786,7 +1866,7 @@ class DroneIrWindow(QMainWindow):
         item = self.model.itemFromIndex(index)
 
         # Check if the clicked item is a second level item (annotation object)
-        if item and item.parent() and item.parent().text() in [RECT_MEAS_NAME, POINT_MEAS_NAME, LINE_MEAS_NAME, POLYLINE_MEAS_NAME]:
+        if item and item.parent() and item.parent().text() in MEASUREMENT_FIELDS:
             # Create Context Menu
             contextMenu = QMenu(self.treeView)  # Use None as parent if self.treeView causes issues
 
@@ -1802,8 +1882,7 @@ class DroneIrWindow(QMainWindow):
             contextMenu.exec(global_point)
 
     def deleteAnnotation(self, item):
-        categories = {LINE_MEAS_NAME: 'meas_line_list', RECT_MEAS_NAME: 'meas_rect_list',
-                      POINT_MEAS_NAME: 'meas_point_list', POLYLINE_MEAS_NAME: 'meas_polyline_list'}
+        categories = MEASUREMENT_FIELDS
         field = categories.get(item.parent().text()) if item.parent() is not None else None
         for index, annotation in enumerate(getattr(self.work_image, field, []) if field else []):
             if annotation.name == item.text():
@@ -1815,6 +1894,13 @@ class DroneIrWindow(QMainWindow):
         # Implement the logic to show the annotation
         lookup_text = item.text()
         print(f"Deleting annotation: {lookup_text}")
+
+        if item.parent() is not None and item.parent().text() == POLYGON_MEAS_NAME:
+            for annotation in getattr(self.work_image, 'meas_polygon_list', []):
+                if annotation.name == lookup_text:
+                    self._show_rectangle_measurement(annotation)
+                    return
+            return
 
         if item.parent() is not None and item.parent().text() == POLYLINE_MEAS_NAME:
             for annotation in getattr(self.work_image, 'meas_polyline_list', []):
@@ -2565,6 +2651,7 @@ class DroneIrWindow(QMainWindow):
         self.pushButton_delete_points.setEnabled(True)
         self.pushButton_delete_lines.setEnabled(True)
         self.pushButton_delete_polylines.setEnabled(True)
+        self.pushButton_delete_polygons.setEnabled(True)
         self.pushButton_hide_markers.setEnabled(True)
 
         # Enable action
@@ -2575,6 +2662,7 @@ class DroneIrWindow(QMainWindow):
         self.actionSpot_meas.setEnabled(True)
         self.actionLine_meas.setEnabled(True)
         self.actionPolyline_meas.setEnabled(True)
+        self.actionPolygon_meas.setEnabled(True)
         self.action3D_temperature.setEnabled(True)
         self.actionAnalytics.setEnabled(bool(self.images))
         self.actionFind_maxima.setEnabled(True)
@@ -2632,6 +2720,7 @@ class DroneIrWindow(QMainWindow):
             self.actionSpot_meas.setEnabled(False)
             self.actionLine_meas.setEnabled(False)
             self.actionPolyline_meas.setEnabled(False)
+            self.actionPolygon_meas.setEnabled(False)
             self.action3D_temperature.setEnabled(False)
             self.actionFind_maxima.setEnabled(False)
             self.actionCompose.setEnabled(False)
@@ -2641,6 +2730,7 @@ class DroneIrWindow(QMainWindow):
             self.actionSpot_meas.setEnabled(True)
             self.actionLine_meas.setEnabled(True)
             self.actionPolyline_meas.setEnabled(bool(self.images) and self.tabWidget.currentIndex() == 0)
+            self.actionPolygon_meas.setEnabled(bool(self.images) and self.tabWidget.currentIndex() == 0)
             self.action3D_temperature.setEnabled(True)
             self.actionFind_maxima.setEnabled(True)
             self.actionCompose.setEnabled(self.has_rgb)
@@ -3103,6 +3193,7 @@ class DroneIrWindow(QMainWindow):
         self.pushButton_delete_points.setEnabled(False)
         self.pushButton_delete_lines.setEnabled(False)
         self.pushButton_delete_polylines.setEnabled(False)
+        self.pushButton_delete_polygons.setEnabled(False)
         self.pushButton_hide_markers.setChecked(False)
         self.pushButton_hide_markers.setEnabled(False)
         self.pushButton_right.setEnabled(False)
@@ -3122,6 +3213,7 @@ class DroneIrWindow(QMainWindow):
         self.actionSpot_meas.setEnabled(False)
         self.actionLine_meas.setEnabled(False)
         self.actionPolyline_meas.setEnabled(False)
+        self.actionPolygon_meas.setEnabled(False)
         self.action3D_temperature.setEnabled(False)
         self.actionAnalytics.setEnabled(False)
         self.actionFind_maxima.setEnabled(False)
@@ -3982,11 +4074,13 @@ class DroneIrWindow(QMainWindow):
             self.actionSpot_meas.setDisabled(True)
             self.actionLine_meas.setDisabled(True)
             self.actionPolyline_meas.setDisabled(True)
+            self.actionPolygon_meas.setDisabled(True)
         else:
             self.actionRectangle_meas.setDisabled(False)
             self.actionSpot_meas.setDisabled(False)
             self.actionLine_meas.setDisabled(False)
             self.actionPolyline_meas.setEnabled(bool(self.images) and self.comboBox_view.currentIndex() == 0)
+            self.actionPolygon_meas.setEnabled(bool(self.images) and self.comboBox_view.currentIndex() == 0)
 
     def hand_pan(self):
         # switch back to hand tool
@@ -4032,8 +4126,10 @@ class DroneIrWindow(QMainWindow):
         add_icon(res.find('img/svg_icons/point.svg'), self.actionSpot_meas)
         add_icon(res.find('img/svg_icons/line.svg'), self.actionLine_meas)
         add_icon(res.find('img/svg_icons/polyline.svg'), self.actionPolyline_meas)
+        add_icon(res.find('img/svg_icons/polygon.svg'), self.actionPolygon_meas)
         add_icon(res.find('img/svg_icons/measure.svg'), self.actionAnalytics)
         add_icon(res.find('img/svg_icons/delete_polyline.svg'), self.pushButton_delete_polylines)
+        add_icon(res.find('img/svg_icons/delete_polygon.svg'), self.pushButton_delete_polygons)
         add_icon(res.find('img/svg_icons/compare.svg'), self.actionCompose)
         add_icon(res.find('img/svg_icons/edge_mix.svg'), self.actionCreate_edge_mix)
         add_icon(res.find('img/svg_icons/3d.svg'), self.action3D_temperature)
@@ -4045,7 +4141,7 @@ class DroneIrWindow(QMainWindow):
         add_icon(res.find('img/svg_icons/anim.svg'), self.actionCreate_anim)
 
         add_icon(res.find('img/svg_icons/reset_range.svg'), self.pushButton_reset_range)
-        add_icon(res.find('img/from_img.png'), self.pushButton_estimate)
+        add_icon(res.find('img/svg_icons/picker.svg'), self.pushButton_estimate)
         add_icon(res.find('img/svg_icons/hist.svg'), self.pushButton_optimhisto)
 
         add_icon(res.find('img/svg_icons/color_meas.svg'), self.pushButton_meas_color)
@@ -4128,6 +4224,9 @@ class DroneIrWindow(QMainWindow):
 
                     for polyline in getattr(self.work_image, 'meas_polyline_list', []):
                         polyline.create_items(temp_unit=self.temp_unit)
+                    for polygon in getattr(self.work_image, 'meas_polygon_list', []):
+                        polygon.compute_highlights(temp_unit=self.temp_unit)
+                        polygon.create_items(temp_unit=self.temp_unit)
 
                     # Refresh annotations and preview
                     self.retrace_items()

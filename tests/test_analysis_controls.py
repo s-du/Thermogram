@@ -48,7 +48,8 @@ class AnalysisControlTests(QtTests):
         self.window.dockWidget_3.raise_()
         self.app.processEvents()
         for action in (self.window.actionLine_meas, self.window.actionRectangle_meas,
-                       self.window.actionSpot_meas, self.window.actionPolyline_meas, self.window.actionHand_selector):
+                       self.window.actionSpot_meas, self.window.actionPolyline_meas,
+                       self.window.actionPolygon_meas, self.window.actionHand_selector):
             action.setEnabled(True)
         self.window.pushButton_hide_markers.setEnabled(True)
         self.window.hand_pan()
@@ -241,7 +242,8 @@ class AnalysisControlTests(QtTests):
 
     def test_all_drawing_tools_emit_instructions_and_escape_returns_to_idle(self):
         for action, label in ((self.window.actionRectangle_meas, 'Rectangle'), (self.window.actionSpot_meas, 'Spot'),
-                              (self.window.actionLine_meas, 'Line'), (self.window.actionPolyline_meas, 'Polyline')):
+                              (self.window.actionLine_meas, 'Line'), (self.window.actionPolyline_meas, 'Polyline'),
+                              (self.window.actionPolygon_meas, 'Polygon')):
             action.trigger()
             self.assertTrue(self.window.label_status.text().startswith(label))
             QTest.keyClick(self.viewer, Qt.Key.Key_Escape)

@@ -401,7 +401,7 @@ class AnalyticsQtTests(QtTests):
         window = DroneIrWindow()
         self.addCleanup(window.close)
         actions = window.toolBar.actions()
-        self.assertIs(actions[actions.index(window.actionPolyline_meas) + 1], window.actionAnalytics)
+        self.assertIs(actions[actions.index(window.actionPolygon_meas) + 1], window.actionAnalytics)
         self.assertFalse(window.actionAnalytics.icon().isNull())
         self.assertFalse(window.actionAnalytics.isEnabled())
         window.images = self.examples()

@@ -14,7 +14,7 @@ from PIL import Image
 from PIL.ExifTags import TAGS, GPSTAGS
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtWidgets import QGraphicsEllipseItem, QGraphicsTextItem
-from PyQt6.QtGui import QImage, QPainter, QPixmap
+from PyQt6.QtGui import QImage, QPainter, QPixmap, QPainterPath, QBrush
 import subprocess
 from types import SimpleNamespace
 from threading import Lock
@@ -739,6 +739,8 @@ class ProcessedIm:
         self.meas_line_list = []
         self.nb_meas_polyline = 0
         self.meas_polyline_list = []
+        self.nb_meas_polygon = 0
+        self.meas_polygon_list = []
 
         # for custom images
         self.nb_custom_imgs = 0
@@ -1498,8 +1500,9 @@ class RectMeas:
         max_index = np.unravel_index(np.argmax(np.where(finite, data, -np.inf)), data.shape)
         sx, sy = getattr(self, '_scene_scale', (1., 1.))
         origin_x, origin_y = getattr(self, '_raw_roi_origin', (x_t_l * sx, y_t_l * sy))
-        xmin, ymin = (min_index[1] + origin_x) / sx, (min_index[0] + origin_y) / sy
-        xmax, ymax = (max_index[1] + origin_x) / sx, (max_index[0] + origin_y) / sy
+        offset = getattr(self, '_sample_center_offset', 0.)
+        xmin, ymin = (min_index[1] + origin_x + offset) / sx, (min_index[0] + origin_y + offset) / sy
+        xmax, ymax = (max_index[1] + origin_x + offset) / sx, (max_index[0] + origin_y + offset) / sy
 
         suffix = self._unit_suffix(temp_unit)
         temp_min = str(round(self._display_temp(self.tmin, temp_unit), 2)) + suffix
@@ -1515,6 +1518,94 @@ class RectMeas:
 
         self.text_items.append(text_item)
         self.ellipse_items.append(ellipse_item)
+
+
+class PolygonMeas(RectMeas):
+    """A closed area with exact native temperatures and a reusable region mask."""
+    def __init__(self, item, vertices):
+        super().__init__(item)
+        from tools.polygon_geometry import validate_polygon
+        points = validate_polygon([[point.x(), point.y()] for point in vertices])
+        self.vertices = [QPointF(*point) for point in points]
+        self.vertex_count = len(self.vertices)
+        path = QPainterPath(self.vertices[0])
+        for point in self.vertices[1:]:
+            path.lineTo(point)
+        path.closeSubpath()
+        self.main_item.setPath(path)
+        self.main_item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+        self.region_mask = np.empty((0, 0), dtype=bool)
+        self._scene_scale = (1., 1.)
+        self._sample_center_offset = .5
+
+    def get_coord_from_item(self, item):
+        points = np.array([[point.x(), point.y()] for point in self.vertices])
+        return [QPointF(*points.min(axis=0)), QPointF(*points.max(axis=0))]
+
+    def compute_temp_data(self, coords, raw_data):
+        from tools.polygon_geometry import polygon_roi
+        if raw_data is None or raw_data.ndim != 2 or not raw_data.size:
+            raise ValueError('No thermal data is available for this polygon')
+        scale = np.asarray(self._scene_scale, dtype=float)
+        if not np.isfinite(scale).all() or np.any(scale <= 0):
+            raise ValueError('Invalid scene-to-thermal scale')
+        points = np.array([[point.x(), point.y()] for point in self.vertices]) * scale
+        bounds, mask = polygon_roi(points, raw_data.shape[1], raw_data.shape[0])
+        x1, y1, x2, y2 = bounds
+        if not mask.any():
+            raise ValueError('The polygon contains no measurement pixels; draw a larger area')
+        data = raw_data[y1:y2, x1:x2].astype(np.result_type(raw_data.dtype, np.float32), copy=True)
+        data[~mask | ~np.isfinite(data)] = np.nan
+        if not np.isfinite(data).any():
+            raise ValueError('The polygon contains no valid temperature samples')
+        self._raw_roi_origin = (x1, y1)
+        self.region_mask, self.data_roi = mask, data
+
+    def crop_pixels(self, pixels, scene_size):
+        """Native RGB/IR bounding crop with transparent pixels outside the area."""
+        from tools.polygon_geometry import polygon_roi
+        height, width = pixels.shape[:2]
+        points = np.array([[point.x(), point.y()] for point in self.vertices]) * [width / scene_size[0], height / scene_size[1]]
+        (x1, y1, x2, y2), mask = polygon_roi(points, width, height)
+        crop = pixels[y1:y2, x1:x2]
+        if crop.ndim == 2:
+            crop = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGRA)
+        elif crop.shape[2] == 3:
+            crop = cv2.cvtColor(crop, cv2.COLOR_BGR2BGRA)
+        else:
+            crop = crop.copy()
+        crop[~mask, 3] = 0
+        return crop
+
+    def compute_data(self, coords, raw_data, rgb_path, ir_path):
+        if raw_data is None or raw_data.ndim != 2 or not raw_data.size:
+            raise ValueError('No thermal data is available for this polygon')
+        pixels = ir_path if isinstance(ir_path, np.ndarray) else cv_read_all_path(ir_path)
+        if pixels is None or not pixels.size:
+            raise ValueError('No thermal preview is available for this polygon')
+        height, width = pixels.shape[:2]
+        self._scene_scale = (raw_data.shape[1] / width, raw_data.shape[0] / height)
+        self.compute_temp_data(coords, raw_data)
+        self.roi_rgb = None
+        if self.has_rgb:
+            rgb = rgb_path if isinstance(rgb_path, np.ndarray) else cv_read_all_path(rgb_path) if rgb_path else None
+            if rgb is not None and rgb.size:
+                self.roi_rgb = self.crop_pixels(rgb, (width, height))
+        return self.crop_pixels(pixels, (width, height)), self.roi_rgb
+
+    def compute_highlights(self, temp_unit='C'):
+        highlights = super().compute_highlights(temp_unit)
+        self.area = int(np.count_nonzero(self.region_mask))
+        highlights[0][1] = self.area
+        return [['Vertices', self.vertex_count], *highlights,
+                ['Valid temperature pixels', int(np.count_nonzero(np.isfinite(self.data_roi)))]]
+
+    def create_items(self, temp_unit='C'):
+        super().create_items(temp_unit)
+        configure_annotation_item(self.main_item)
+        for number, point in enumerate(self.vertices, 1):
+            self.ellipse_items.append(annotation_marker(point, 4))
+            self.text_items.append(AnnotationLabel(f'P{number}', point, vertex=True))
 
 
 # CROP OPS __________________________________________________

@@ -59,6 +59,7 @@ class AppConfig(BaseModel):
     POINT_MEAS_NAME: str = 'Spot measurements'
     LINE_MEAS_NAME: str = 'Line measurements'
     POLYLINE_MEAS_NAME: str = 'Polyline measurements'
+    POLYGON_MEAS_NAME: str = 'Polygon measurements'
 
     VIEWS: List[str] = ['Thermal undistorted', 'RGB crop', 'Picture-in-Picture']
     LEGEND: List[str] = ['Compact horizontal', 'Matplotlib style', 'Histogram']

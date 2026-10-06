@@ -32,7 +32,7 @@ RECORD_ROLE = VALUE_ROLE + 1
 COLUMNS = ('Picture', 'Annotation', 'Type', 'Pixels', 'Sample shape', 'Average',
            'Minimum', 'Maximum', 'Std. deviation')
 NUMERIC_COLUMNS = {3, 5, 6, 7, 8}
-ICONS = {'Spot': 'point.svg', 'Line': 'line.svg', 'Polyline': 'polyline.svg', 'Rectangle': 'rectangle.svg'}
+ICONS = {'Spot': 'point.svg', 'Line': 'line.svg', 'Polyline': 'polyline.svg', 'Rectangle': 'rectangle.svg', 'Polygon': 'polygon.svg'}
 SERIES_COLORS = ('#0072b2', '#d55e00', '#009e73', '#cc79a7', '#e69f00', '#56b4e9',
                  '#8c564b', '#6f4c9b', '#7f7f7f', '#bcbd22')
 
@@ -683,7 +683,7 @@ class AnalyticsDialog(CsvDialog):
             return
         self.model.set_records(records)
         self.progress.hide()
-        self.message.setText('No annotations yet. Create spot, line, polyline or rectangle measurements on your pictures.'
+        self.message.setText('No annotations yet. Create spot, line, polyline, rectangle or polygon measurements on your pictures.'
             if not records else 'Native IR samples · Population standard deviation · NaN/NoData excluded · Hidden measurements included')
         self.update_summary()
 

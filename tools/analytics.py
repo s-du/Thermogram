@@ -14,6 +14,7 @@ import numpy as np
 MEASUREMENT_TYPES = (
     ('Spot', 'meas_point_list'), ('Line', 'meas_line_list'),
     ('Polyline', 'meas_polyline_list'), ('Rectangle', 'meas_rect_list'),
+    ('Polygon', 'meas_polygon_list'),
 )
 
 
@@ -38,16 +39,17 @@ class MeasurementRecord:
     minimum: float | None = None
     maximum: float | None = None
     std: float | None = None
+    region_mask: np.ndarray | None = None
 
     @property
     def pixels(self):
-        return int(self.samples.size)
+        return int(np.count_nonzero(self.region_mask)) if self.region_mask is not None else int(self.samples.size)
 
     @property
     def shape_text(self):
         if self.samples.ndim == 2:
             height, width = self.samples.shape
-            return f'{width:,} × {height:,} matrix'
+            return f'{width:,} × {height:,} ' + ('masked matrix' if self.region_mask is not None else 'matrix')
         return f'{self.pixels:,} array'
 
     @property
@@ -72,18 +74,22 @@ def _current_samples(image, annotation, kind):
         # Copy the measurement shell, never its graphics items or full image.
         # These sampling methods replace data arrays without modifying items.
         snapshot = copy(annotation)
-        if kind == 'Rectangle':
+        if kind in ('Rectangle', 'Polygon'):
             snapshot.compute_temp_data(snapshot.get_coord_from_item(snapshot.main_item), raw)
         else:
             snapshot.compute_data(raw)
+        if kind == 'Polygon':
+            return np.asarray(snapshot.data_roi), snapshot.region_mask
         return np.asarray(snapshot.data_roi)
     if kind == 'Spot':
         return np.asarray([annotation.temp])
+    if kind == 'Polygon':
+        return np.asarray(annotation.data_roi), annotation.region_mask
     return np.asarray(annotation.data_roi)
 
 
 def snapshot_measurements(images, picture_names=None):
-    """Collect all four types, including hidden annotations, without lazy loads."""
+    """Collect all measurement types, including hidden ones, without lazy loads."""
     records = []
     names = picture_names or []
     paths = [str(getattr(image, 'path', '')) for image in images]
@@ -101,22 +107,31 @@ def snapshot_measurements(images, picture_names=None):
         for kind, field in MEASUREMENT_TYPES:
             for number, annotation in enumerate(getattr(image, field, []), 1):
                 issue = ''
+                region_mask = None
                 try:
                     samples = _current_samples(image, annotation, kind)
+                    if kind == 'Polygon':
+                        samples, region_mask = samples
+                        region_mask = np.asarray(region_mask, dtype=bool).view()
+                        if region_mask.shape != samples.shape:
+                            raise ValueError('Polygon mask and temperature matrix dimensions differ')
+                        region_mask.setflags(write=False)
                     if not np.issubdtype(samples.dtype, np.number):
                         samples = np.asarray(samples, dtype=float)
-                    if kind != 'Rectangle':
+                    if kind not in ('Rectangle', 'Polygon'):
                         samples = samples.reshape(-1)
                     elif samples.ndim != 2:
-                        raise ValueError('Rectangle temperature data must be a matrix')
+                        raise ValueError('Area temperature data must be a matrix')
                 except Exception as exc:
                     # A legacy/broken measurement must not hide the rest.
-                    samples = np.empty((0, 0) if kind == 'Rectangle' else (0,))
+                    samples = np.empty((0, 0) if kind in ('Rectangle', 'Polygon') else (0,))
+                    region_mask = None
                     issue = str(exc)
                 samples = samples.view()
                 samples.setflags(write=False)
                 records.append(MeasurementRecord(image_index, picture, path, annotation,
-                    str(getattr(annotation, 'name', '') or f'{kind} {number}'), kind, samples, issue))
+                    str(getattr(annotation, 'name', '') or f'{kind} {number}'), kind, samples, issue,
+                    region_mask=region_mask))
     return records
 
 
@@ -174,7 +189,7 @@ def histogram_distribution(records, bins=40, unit='C', cancelled=lambda: False):
     """Exact counts in shared bin edges (spots never enter comparisons)."""
     records = [record for record in records if record.comparable]
     if not records:
-        raise ValueError('Select a line, polyline or rectangle with valid temperatures.')
+        raise ValueError('Select a line, polyline, rectangle or polygon with valid temperatures.')
     low = display_temperature(min(record.minimum for record in records), unit)
     high = display_temperature(max(record.maximum for record in records), unit)
     if high <= low:
@@ -239,6 +254,8 @@ def write_samples_csv(stream, records, unit='C'):
         for chunk in sample_chunks(record.samples):
             for offset, value in enumerate(chunk):
                 index = start + offset
+                if record.region_mask is not None and not record.region_mask.flat[index]:
+                    continue  # Exterior bounding-box pixels are not polygon samples.
                 row, col = divmod(index, record.samples.shape[1]) if record.samples.ndim == 2 else ('', '')
                 valid = bool(np.isfinite(value))
                 writer.writerow(identity + [index, row, col,

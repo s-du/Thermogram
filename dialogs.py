@@ -3769,6 +3769,79 @@ class MeasLineDialog(QtWidgets.QDialog):
         return highlights
 
 
+def _area_display_surface(data, region_mask=None, max_dim=48):
+    """Bound the plotted mesh; preserve polygon holes instead of filling them."""
+    data = np.asarray(data, dtype=np.float32)
+    if not data.size:
+        return data
+    if region_mask is None:
+        finite = data[np.isfinite(data)]
+        fill = float(finite.mean()) if finite.size else 0.
+        data = np.nan_to_num(data, nan=fill, posinf=fill, neginf=fill)
+        factor = min(1., max_dim / max(data.shape))
+        return zoom(data, (factor, factor), order=1) if factor < 1 else data
+    mask = np.asarray(region_mask, dtype=bool)
+    valid = mask & np.isfinite(data)
+    factor = min(1., max_dim / max(data.shape))
+    shape = (max(2, round(data.shape[1] * factor)), max(2, round(data.shape[0] * factor)))
+    values = np.where(valid, data, 0)
+    if shape != (data.shape[1], data.shape[0]):
+        interpolation = cv2.INTER_AREA if factor < 1 else cv2.INTER_LINEAR
+        weights = cv2.resize(valid.astype(np.float32), shape, interpolation=interpolation)
+        values = cv2.resize(values, shape, interpolation=interpolation)
+        # Preserve narrow regions at the bounded mesh resolution too. A cell
+        # is outside only when none of its native pixels belong to the area.
+        mask = cv2.resize(mask.astype(np.float32), shape, interpolation=interpolation) > 0
+        data = np.divide(values, weights, out=np.full(values.shape, np.nan, np.float32), where=weights > 0)
+        data[~mask] = np.nan
+        return data
+    return np.where(valid, data, np.nan)
+
+
+class _AreaSummaryModel(wid.TableModel):
+    """Readable display precision, with exact values retained in tooltips/data."""
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        value = self._data[index.row()][index.column()]
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return str(value)
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            return int((Qt.AlignmentFlag.AlignRight if index.column() == 1 else Qt.AlignmentFlag.AlignLeft)
+                       | Qt.AlignmentFlag.AlignVCenter)
+        if role == Qt.ItemDataRole.DisplayRole and index.column() == 1:
+            if isinstance(value, (int, np.integer)):
+                return f'{value:,}'
+            try:
+                return f'{float(value):.2f}'
+            except (TypeError, ValueError):
+                return str(value)
+        return super().data(index, role)
+
+
+def _configure_area_summary(table, highlights):
+    model = _AreaSummaryModel(highlights)
+    table.setModel(model)
+    table.horizontalHeader().hide()
+    table.verticalHeader().hide()
+    table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+    table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+    # The .ui template fixes the panel to 250px. Grow only when the current
+    # screen font/values need it; never tie widget sizes to image dimensions.
+    metrics = table.fontMetrics()
+    width = sum(max(metrics.horizontalAdvance(str(model.data(model.index(row, column))))
+                    for row in range(len(highlights))) + 20 for column in (0, 1)) + 2 * table.frameWidth()
+    table.setMinimumWidth(max(250, width))
+    table.setMaximumWidth(max(250, width))
+    return model
+
+
+def _remove_area_placeholder_spacers(layout):
+    for index in reversed(range(layout.count())):
+        if layout.itemAt(index).spacerItem() is not None:
+            layout.takeAt(index)
+
+
 class Meas3dDialog_simple(QtWidgets.QDialog):
     def __init__(self, rect_annot, temp_unit='C'):
         QtWidgets.QDialog.__init__(self)
@@ -3786,16 +3859,18 @@ class Meas3dDialog_simple(QtWidgets.QDialog):
         self.ax.set_zlabel(f'Temperature [{suffix}]')
 
         self.data = rect_annot.data_roi * 1.8 + 32 if temp_unit == 'F' else rect_annot.data_roi
+        self._region_mask = getattr(rect_annot, 'region_mask', None)
+        self._surface_source = self.data
         self.highlights = rect_annot.compute_highlights(temp_unit=temp_unit)
 
         # add table model for data
-        self.model = wid.TableModel(self.highlights)
-        self.tableView.setModel(self.model)
+        self.model = _configure_area_summary(self.tableView, self.highlights)
 
         # add matplotlib toolbar
+        _remove_area_placeholder_spacers(self.verticalLayout)
         toolbar = NavigationToolbar2QT(self.matplot_c, self)
         self.verticalLayout.addWidget(toolbar)
-        self.verticalLayout.addWidget(self.matplot_c)
+        self.verticalLayout.addWidget(self.matplot_c, 1)
 
         # button actions
         self.buttonBox.accepted.connect(self.accept)
@@ -3807,23 +3882,9 @@ class Meas3dDialog_simple(QtWidgets.QDialog):
         pass
 
     def surface_from_image_matplot(self, colormap, n_colors, col_low, col_high):
-        self.data = np.asarray(self.data, dtype=np.float32)
-        if self.data.size == 0:
+        self.data = _area_display_surface(self._surface_source, self._region_mask)
+        if not np.isfinite(self.data).any():
             return
-        # Replace invalid values for stable 3D rendering.
-        if not np.all(np.isfinite(self.data)):
-            finite = self.data[np.isfinite(self.data)]
-            fill = float(np.nanmean(finite)) if finite.size else 0.0
-            self.data = np.nan_to_num(self.data, nan=fill, posinf=fill, neginf=fill)
-
-        # Bound the plotted mesh independently of native measurement data.
-        max_dim = 48  # Bound 3D polygons; exact measurement data/statistics stay untouched.
-
-        # Determine the resize factor based on the larger scaling required
-        if self.data.shape[0] > max_dim or self.data.shape[1] > max_dim:
-            resize_factor = min(1.0, max_dim / max(self.data.shape[0], self.data.shape[1]))
-            # Apply the same resize factor to both dimensions to maintain aspect ratio
-            self.data = zoom(self.data, (resize_factor, resize_factor), order=1)
 
         # Step 2: Colormap operation
         if colormap in tt.LIST_CUSTOM_NAMES:
@@ -3850,8 +3911,8 @@ class Meas3dDialog_simple(QtWidgets.QDialog):
         # Adjust the axis limits to match the aspect ratio of the data
         self.ax.set_xlim(0, self.data.shape[0])
         self.ax.set_ylim(0, self.data.shape[1])
-        z_min = float(np.min(self.data))
-        z_max = float(np.max(self.data))
+        z_min = float(np.nanmin(self.data))
+        z_max = float(np.nanmax(self.data))
         if z_max <= z_min:
             eps = max(1e-3, abs(z_min) * 1e-6)
             z_max = z_min + eps
@@ -3896,20 +3957,23 @@ class Meas3dDialog(QtWidgets.QDialog):
         self.ax.set_zlabel(f'Temperature [{suffix}]')
 
         self.data = rect_annot.data_roi * 1.8 + 32 if temp_unit == 'F' else rect_annot.data_roi
+        self._region_mask = getattr(rect_annot, 'region_mask', None)
+        self._surface_source = self.data
         self.highlights = rect_annot.compute_highlights(temp_unit=temp_unit)
 
         # create dualviewer
+        _remove_area_placeholder_spacers(self.verticalLayout)
         self.dual_view = wid.DualViewer()
-        self.verticalLayout.addWidget(self.dual_view)
+        self.verticalLayout.addWidget(self.dual_view, 1)
 
         # add table model for data
-        self.model = wid.TableModel(self.highlights)
-        self.tableView.setModel(self.model)
+        self.model = _configure_area_summary(self.tableView, self.highlights)
 
         # add matplotlib toolbar
+        _remove_area_placeholder_spacers(self.verticalLayout_3)
         toolbar = NavigationToolbar2QT(self.matplot_c, self)
         self.verticalLayout_3.addWidget(toolbar)
-        self.verticalLayout_3.addWidget(self.matplot_c)
+        self.verticalLayout_3.addWidget(self.matplot_c, 1)
 
         # button actions
         self.buttonBox.accepted.connect(self.accept)
@@ -3921,23 +3985,9 @@ class Meas3dDialog(QtWidgets.QDialog):
         pass
 
     def surface_from_image_matplot(self, colormap, n_colors, col_low, col_high):
-        self.data = np.asarray(self.data, dtype=np.float32)
-        if self.data.size == 0:
+        self.data = _area_display_surface(self._surface_source, self._region_mask)
+        if not np.isfinite(self.data).any():
             return
-        # Replace invalid values for stable 3D rendering.
-        if not np.all(np.isfinite(self.data)):
-            finite = self.data[np.isfinite(self.data)]
-            fill = float(np.nanmean(finite)) if finite.size else 0.0
-            self.data = np.nan_to_num(self.data, nan=fill, posinf=fill, neginf=fill)
-
-        # Bound the plotted mesh independently of native measurement data.
-        max_dim = 48  # Bound interactive 3D polygons, not measurement precision.
-
-        # Determine the resize factor based on the larger scaling required
-        if self.data.shape[0] > max_dim or self.data.shape[1] > max_dim:
-            resize_factor = min(1.0, max_dim / max(self.data.shape[0], self.data.shape[1]))
-            # Apply the same resize factor to both dimensions to maintain aspect ratio
-            self.data = zoom(self.data, (resize_factor, resize_factor), order=1)
 
         # Step 2: Colormap operation
         if colormap in tt.LIST_CUSTOM_NAMES:
@@ -3964,8 +4014,8 @@ class Meas3dDialog(QtWidgets.QDialog):
         # Adjust the axis limits to match the aspect ratio of the data
         self.ax.set_xlim(0, self.data.shape[0])
         self.ax.set_ylim(0, self.data.shape[1])
-        z_min = float(np.min(self.data))
-        z_max = float(np.max(self.data))
+        z_min = float(np.nanmin(self.data))
+        z_max = float(np.nanmax(self.data))
         if z_max <= z_min:
             eps = max(1e-3, abs(z_min) * 1e-6)
             z_max = z_min + eps

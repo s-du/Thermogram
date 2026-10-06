@@ -200,7 +200,7 @@ def add_table_from_annotations(doc, annotations, title="Annotations Summary", st
     Add a table summarizing annotations to the doc.
     annotations: list of dicts or objects with annotation info
     style_template: dict with table style settings (optional)
-    annotation_type: type of annotation ('rect', 'point', 'line', 'polyline') to customize display
+    annotation_type: type of annotation ('rect', 'polygon', 'point', 'line', 'polyline') to customize display
     """
     if not annotations:
         return
@@ -219,10 +219,13 @@ def add_table_from_annotations(doc, annotations, title="Annotations Summary", st
             ann_dicts.append(ann)
     
     # Select relevant keys based on annotation type
-    if annotation_type == 'rect':
+    if annotation_type in ('rect', 'polygon'):
         # For rectangular measurements, focus on temperature data and area
         keys = ['name', 'tmin', 'tmax', 'tmean', 'tstd', 'area']
         headers = ['Name', 'Min Temp (°C)', 'Max Temp (°C)', 'Mean Temp (°C)', 'Std Dev (°C)', 'Area (px²)']
+        if annotation_type == 'polygon':
+            keys.append('vertex_count')
+            headers.append('Vertices')
     elif annotation_type == 'point':
         # For point measurements, show position and temperature
         keys = ['name', 'temp']
@@ -544,8 +547,9 @@ def create_word_report(
         all_rect_measurements = []
         for img_idx, img in enumerate(processed_images):
             pim = img if isinstance(img, ProcessedIm) else img
-            if hasattr(pim, 'meas_rect_list') and pim.meas_rect_list:
-                for rect in pim.meas_rect_list:
+            areas = list(getattr(pim, 'meas_rect_list', [])) + list(getattr(pim, 'meas_polygon_list', []))
+            if areas:
+                for rect in areas:
                     if hasattr(rect, 'tmax') and hasattr(rect, 'tmin'):
                         name = getattr(rect, 'name', f'Area in Image {img_idx}')
                         all_rect_measurements.append({
@@ -836,6 +840,9 @@ def create_word_report(
         if getattr(pim, 'meas_polyline_list', []):
             add_table_from_annotations(doc, pim.meas_polyline_list, title="Polyline Profile Measurements",
                                       style_template=tpl, annotation_type='polyline')
+        if getattr(pim, 'meas_polygon_list', []):
+            add_table_from_annotations(doc, pim.meas_polygon_list, title="Polygon Area Measurements",
+                                      style_template=tpl, annotation_type='polygon')
         doc.add_page_break()
 
     doc.save(output_path)

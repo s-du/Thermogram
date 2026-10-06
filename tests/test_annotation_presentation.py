@@ -203,6 +203,38 @@ class LabelTests(AnnotationTests):
 
 
 class MagnifierTests(AnnotationTests):
+    def test_picker_svg_renders_with_its_tip_at_the_sampled_pixel(self):
+        background = QPixmap(200, 200)
+        background.fill(Qt.GlobalColor.white)
+        item = CircularPixmapItem(background, 200, center_temperature=30)
+        self.assertFalse(item.eyedropper_icon.isNull())
+        self.assertTrue(item._picker_renderer.isValid())
+        rendered = QImage(200, 200, QImage.Format.Format_ARGB32)
+        rendered.fill(Qt.GlobalColor.white)
+        painter = QPainter(rendered)
+        painter.translate(100, 100)
+        item.paint(painter, None)
+        painter.end()
+
+        expected = QImage(200, 200, QImage.Format.Format_ARGB32)
+        expected.fill(Qt.GlobalColor.white)
+        painter = QPainter(expected)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        renderer = QSvgRenderer(str(Path('resources/img/svg_icons/picker.svg').resolve()))
+        renderer.render(painter, QRectF(100 - 18 / 8, 100 - 18 * 7 / 8, 18, 18))
+        painter.end()
+        # Compare only the cursor, excluding the temperature label below it.
+        self.assertEqual(rendered.copy(90, 80, 35, 25), expected.copy(90, 80, 35, 25))
+        self.assertNotEqual(rendered.pixelColor(111, 88), QColor('white'))
+
+    def test_temperature_range_button_uses_the_same_picker_svg(self):
+        window = DroneIrWindow()
+        self.addCleanup(window.close)
+        actual = window.pushButton_estimate.icon().pixmap(QSize(32, 32), QIcon.Mode.Normal).toImage()
+        expected = QIcon(str(Path('resources/img/svg_icons/picker.svg').resolve())).pixmap(QSize(32, 32)).toImage()
+        self.assertFalse(actual.isNull())
+        self.assertEqual(actual, expected)
+
     def test_magnifier_covers_annotations_and_shows_on_right_press(self):
         viewer = self.viewer()
         line = QGraphicsLineItem(QLineF(200, 240, 440, 240))
@@ -332,7 +364,7 @@ class DeleteIconTests(AnnotationTests):
         folder = Path('resources/img/svg_icons')
         namespace = {'s': 'http://www.w3.org/2000/svg'}
         delete_path = ET.parse(folder / 'delete.svg').getroot().find('s:path', namespace).attrib['d']
-        for name in ('point', 'line', 'rectangle', 'polyline'):
+        for name in ('point', 'line', 'rectangle', 'polyline', 'polygon'):
             with self.subTest(name=name):
                 path = folder / f'delete_{name}.svg'
                 root = ET.parse(path).getroot()
@@ -351,12 +383,13 @@ class DeleteIconTests(AnnotationTests):
                 self.assertGreater(len(pixels), 40)
                 self.assertTrue(all(color.red() > color.green() * 2 for color in pixels))
 
-    def test_analysis_buttons_use_four_distinct_red_svg_icons(self):
+    def test_analysis_buttons_use_five_distinct_red_svg_icons(self):
         window = DroneIrWindow()
         self.addCleanup(window.close)
         icons = []
         for button in (window.pushButton_delete_points, window.pushButton_delete_lines,
-                       window.pushButton_delete_area, window.pushButton_delete_polylines):
+                       window.pushButton_delete_area, window.pushButton_delete_polylines,
+                       window.pushButton_delete_polygons):
             self.assertEqual(button.iconSize(), QSize(22, 22))
             image = button.icon().pixmap(QSize(32, 32), QIcon.Mode.Normal).toImage()
             self.assertFalse(image.isNull())

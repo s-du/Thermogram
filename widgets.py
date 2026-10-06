@@ -1,6 +1,7 @@
 from PyQt6.QtCore import *  # Changed from PySide6.QtCore
 from PyQt6.QtGui import *  # Changed from PySide6.QtGui
 from PyQt6.QtWidgets import *  # Changed from PySide6.QtWidgets
+from PyQt6.QtSvg import QSvgRenderer
 
 from PIL import Image
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
@@ -968,12 +969,16 @@ class LegendContainer(QGraphicsRectItem):
 
 # MAGNIFYING GLASS
 class CircularPixmapItem(QGraphicsRectItem):
-    def __init__(self, pixmap, size, parent=None, center_temperature=None, eyedropper_icon=res.find('img/dropper.png'), temp_unit='C'):
+    def __init__(self, pixmap, size, parent=None, center_temperature=None, eyedropper_icon=res.find('img/svg_icons/picker.svg'), temp_unit='C'):
         super().__init__(-size / 2, -size / 2, size, size, parent)
         self.pixmap = pixmap
         self.size = size
         self.center_temperature = center_temperature
         self.eyedropper_icon = QPixmap(eyedropper_icon)  # QPixmap for the icon
+        self._picker_renderer = QSvgRenderer(eyedropper_icon) if str(eyedropper_icon).lower().endswith('.svg') else None
+        # The supplied picker tip is at (120, 840) in its 960-square viewBox.
+        # Place that tip exactly on the sampled pixel, not the SVG's corner.
+        self._picker_hotspot = QPointF(.125, .875) if os.path.basename(str(eyedropper_icon)) == 'picker.svg' else QPointF(0, 1)
         self.temp_unit = temp_unit
 
     def display_temp(self, t_celsius):
@@ -1009,15 +1014,20 @@ class CircularPixmapItem(QGraphicsRectItem):
         if self.center_temperature is not None:
             # Draw eyedropper icon at center
 
-            if self.eyedropper_icon:
+            if not self.eyedropper_icon.isNull():
                 icon_size = 18
                 icon_rect = QRectF(
-                    0,
-                    -icon_size,
+                    -icon_size * self._picker_hotspot.x(),
+                    -icon_size * self._picker_hotspot.y(),
                     icon_size,
                     icon_size
                 )
-                painter.drawPixmap(icon_rect.toRect(), self.eyedropper_icon)
+                if self._picker_renderer is not None and self._picker_renderer.isValid():
+                    # Render the vector at paint time so HiDPI remains sharp;
+                    # the lens keeps the same screen-space size when zooming.
+                    self._picker_renderer.render(painter, icon_rect)
+                else:
+                    painter.drawPixmap(icon_rect.toRect(), self.eyedropper_icon)
 
             painter.save()
             text = f"{self.display_temp(self.center_temperature):.1f}{self.temp_unit_suffix()}"
@@ -1096,6 +1106,7 @@ class PhotoViewer(QGraphicsView):
     endDrawing_point_meas = pyqtSignal(QPointF)
     endDrawing_line_meas = pyqtSignal(QGraphicsLineItem)
     endDrawing_polyline_meas = pyqtSignal(QGraphicsPathItem, list)
+    endDrawing_polygon_meas = pyqtSignal(QGraphicsPathItem, list)
     polylineHint = pyqtSignal(str)
     polylineCancelled = pyqtSignal()
     toolHint = pyqtSignal(str)
@@ -1121,6 +1132,7 @@ class PhotoViewer(QGraphicsView):
         self.point_meas = False
         self.line_meas = False
         self.polyline_meas = False
+        self.polygon_meas = False
         self._polyline_points = []
         self._polyline_item = None
         self._polyline_hover_item = None
@@ -1484,8 +1496,7 @@ class PhotoViewer(QGraphicsView):
 
     def draw_all_meas(self, meas_items):
         for item in meas_items:
-            if isinstance(item, QGraphicsLineItem) or isinstance(item, QGraphicsRectItem) or isinstance(item,
-                                                                                                        QGraphicsEllipseItem):
+            if isinstance(item, (QGraphicsLineItem, QGraphicsRectItem, QGraphicsEllipseItem, QGraphicsPathItem)):
                 item.setPen(self.pen_meas)
             configure_annotation_item(item)
             self._scene.addItem(item)
@@ -1679,6 +1690,7 @@ class PhotoViewer(QGraphicsView):
         self.point_meas = mode == 'point'
         self.line_meas = mode == 'line'
         self.polyline_meas = mode == 'polyline'
+        self.polygon_meas = mode == 'polygon'
         self.painting = False
         self._selection_press = None
         self._point_press_valid = False
@@ -1692,9 +1704,10 @@ class PhotoViewer(QGraphicsView):
             'point': 'Spot: left-click on the thermal image · Esc: cancel',
             'line': 'Line: drag with the left button · Esc: cancel',
             'polyline': 'Polyline: left-click to add vertices · Right-click to finish (2+ points) · Backspace: undo · Esc: cancel',
+            'polygon': 'Polygon: left-click to add vertices · Right-click to close (3+ points) · Backspace: undo · Esc: cancel',
             None: 'Waiting for tool selection',
         }
-        if self.polyline_meas:
+        if self.polyline_meas or self.polygon_meas:
             self._polyline_hint(hints[mode])
         else:
             self.toolHint.emit(hints.get(mode, hints[None]))
@@ -1704,7 +1717,7 @@ class PhotoViewer(QGraphicsView):
             self._polyline_item = QGraphicsPathItem()
             self._polyline_item.setPen(self.pen_meas)
             self._scene.addItem(self._polyline_item)
-            self._polyline_hover_item = QGraphicsLineItem()
+            self._polyline_hover_item = QGraphicsPathItem()
             pen = QPen(self.pen_meas)
             pen.setStyle(Qt.PenStyle.DashLine)
             self._polyline_hover_item.setPen(pen)
@@ -1714,7 +1727,12 @@ class PhotoViewer(QGraphicsView):
             path.moveTo(self._polyline_points[0])
             for point in self._polyline_points[1:]:
                 path.lineTo(point)
+            if self.polygon_meas and len(self._polyline_points) >= 3:
+                path.closeSubpath()
         self._polyline_item.setPath(path)
+        fill = QColor(self.pen_meas.color())
+        fill.setAlpha(24)
+        self._polyline_item.setBrush(QBrush(fill) if self.polygon_meas else QBrush(Qt.BrushStyle.NoBrush))
         for item in self._polyline_markers:
             self._scene.removeItem(item)
         self._polyline_markers = []
@@ -1729,24 +1747,55 @@ class PhotoViewer(QGraphicsView):
                 self._scene.addItem(item)
                 self._polyline_markers.append(item)
         if hover is not None and self._polyline_points:
-            self._polyline_hover_item.setLine(QLineF(self._polyline_points[-1], hover))
-            self._polyline_hover_item.show()
+            self._update_vertex_hover(hover)
         else:
             self._polyline_hover_item.hide()
         self.request_annotation_layout()
 
+    def _update_vertex_hover(self, hover):
+        path = QPainterPath(self._polyline_points[-1])
+        path.lineTo(hover)
+        if self.polygon_meas and len(self._polyline_points) >= 2:
+            path.lineTo(self._polyline_points[0])
+        self._polyline_hover_item.setPath(path)
+        self._polyline_hover_item.show()
+
+    def _vertex_hint(self):
+        label = 'Polygon' if self.polygon_meas else 'Polyline'
+        finish = 'close' if self.polygon_meas else 'finish'
+        return f'{label}: {len(self._polyline_points)} vertices · Right-click to {finish} · Backspace: undo · Esc: cancel'
+
     def _finish_polyline(self):
-        if len(self._polyline_points) < 2:
-            self._polyline_hint('Polyline needs at least two different vertices. Left-click to add more points.')
+        polygon = self.polygon_meas
+        minimum = 3 if polygon else 2
+        if len(self._polyline_points) < minimum:
+            label = 'Polygon' if polygon else 'Polyline'
+            self._polyline_hint(f'{label} needs at least {minimum} different vertices. Left-click to add more points.')
             return
         item, points = self._polyline_item, list(self._polyline_points)
+        if polygon:
+            from tools.polygon_geometry import validate_polygon
+            try:
+                points = [QPointF(*point) for point in validate_polygon([[point.x(), point.y()] for point in points])]
+            except ValueError as exc:
+                self._polyline_hint(f'Polygon: {exc}')
+                return
+            path = QPainterPath(points[0])
+            for point in points[1:]:
+                path.lineTo(point)
+            path.closeSubpath()
+            item.setPath(path)
+            item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
         self._polyline_item = None  # The completed path now belongs to the annotation.
         self.cancel_polyline()
         self.set_measurement_mode(None)
-        self.endDrawing_polyline_meas.emit(item, points)
+        if polygon:
+            self.endDrawing_polygon_meas.emit(item, points)
+        else:
+            self.endDrawing_polyline_meas.emit(item, points)
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape and any((self.rect_meas, self.point_meas, self.line_meas, self.polyline_meas)):
+        if event.key() == Qt.Key.Key_Escape and any((self.rect_meas, self.point_meas, self.line_meas, self.polyline_meas, self.polygon_meas)):
             was_polyline = self.polyline_meas
             self.set_measurement_mode(None)
             if was_polyline:
@@ -1754,12 +1803,12 @@ class PhotoViewer(QGraphicsView):
             self.toolCancelled.emit()
             event.accept()
             return
-        if self.polyline_meas:
+        if self.polyline_meas or self.polygon_meas:
             if event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
                 if self._polyline_points:
                     self._polyline_points.pop()
                     self._update_polyline_preview()
-                self._polyline_hint(f'Polyline: {len(self._polyline_points)} vertices · Right-click to finish · Backspace: undo · Esc: cancel')
+                self._polyline_hint(self._vertex_hint())
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -1793,7 +1842,7 @@ class PhotoViewer(QGraphicsView):
             self.request_annotation_layout()
 
     def mousePressEvent(self, event):
-        if self.polyline_meas and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+        if (self.polyline_meas or self.polygon_meas) and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             self.setFocus(Qt.FocusReason.MouseFocusReason)
             if event.button() == Qt.MouseButton.RightButton:
                 self._polyline_finish_pressed = True
@@ -1804,7 +1853,7 @@ class PhotoViewer(QGraphicsView):
                     if not self._polyline_points or QLineF(self._polyline_points[-1], point).length() > 1e-4:
                         self._polyline_points.append(point)
                         self._update_polyline_preview()
-                        self._polyline_hint(f'Polyline: {len(self._polyline_points)} vertices · Right-click to finish · Backspace: undo · Esc: cancel')
+                        self._polyline_hint(self._vertex_hint())
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1863,14 +1912,15 @@ class PhotoViewer(QGraphicsView):
             self.setCursor(Qt.CursorShape.BlankCursor)
             self.update_magnifier(event.pos())
 
-        elif self.polyline_meas:
+        elif self.polyline_meas or self.polygon_meas:
             point = self.mapToScene(event.pos())
             if self._polyline_item is not None:
                 self._polyline_hover_item.setVisible(bool(self._polyline_points)
                                                      and 0 <= point.x() < self._photo.pixmap().width()
                                                      and 0 <= point.y() < self._photo.pixmap().height())
                 if self._polyline_points:
-                    self._polyline_hover_item.setLine(QLineF(self._polyline_points[-1], point))
+                    if self._polyline_hover_item.isVisible():
+                        self._update_vertex_hover(point)
 
         elif self.rect_meas:
             if self._current_rect_item is not None:
@@ -1898,7 +1948,7 @@ class PhotoViewer(QGraphicsView):
             # A press outside the image does not silently deactivate the tool.
             event.accept()
             return
-        if self.polyline_meas and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+        if (self.polyline_meas or self.polygon_meas) and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             if event.button() == Qt.MouseButton.RightButton and self._polyline_finish_pressed:
                 self._polyline_finish_pressed = False
                 self._finish_polyline()
@@ -1975,7 +2025,7 @@ class PhotoViewer(QGraphicsView):
 
     # MISC
     def toggleDragMode(self):
-        drawing = any((self.rect_meas, self.point_meas, self.line_meas, self.polyline_meas, self.painting))
+        drawing = any((self.rect_meas, self.point_meas, self.line_meas, self.polyline_meas, self.polygon_meas, self.painting))
         self.setDragMode(QGraphicsView.DragMode.NoDrag if drawing else QGraphicsView.DragMode.ScrollHandDrag)
 
     def showEvent(self, event):
@@ -2001,7 +2051,7 @@ class PhotoViewer(QGraphicsView):
         self.set_selected_annotation(None)
         self._annotations = []
         self._item_annotations = {}
-        if any((self.rect_meas, self.point_meas, self.line_meas, self.polyline_meas)):
+        if any((self.rect_meas, self.point_meas, self.line_meas, self.polyline_meas, self.polygon_meas)):
             self.set_measurement_mode(None)
             self.toolCancelled.emit()
         else:
