@@ -354,6 +354,8 @@ class ScanResult:
 def pair_captures(files, *, cross_folders=False, metadata_fallback=False, cancelled=lambda: False):
     """Counter/stem first, guarded by camera/time/serial; never sorted-list zip.
 
+    M2EA can increment its counter per file (W n, T n+1). This secondary
+    rule requires original role suffixes and capture times on both files.
     Original folders retain directory boundaries. Explicit organized sources
     allow cross-directory matching and unique metadata matches for renamed files.
     """
@@ -390,17 +392,17 @@ def pair_captures(files, *, cross_folders=False, metadata_fallback=False, cancel
         group.sort(key=lambda ir: times[ir.path])
         timed_indices[key] = [times[ir.path] for ir in group]
 
-    def compatible(ir, companion, *, fallback=False):
+    def compatible(ir, companion, *, fallback=False, sequential=False):
         if ir.model != companion.model:
             # In explicit source folders, a unique filename match can recover
             # an RGB file whose model EXIF was stripped. Never guess its model
             # from time alone, or pair two different known camera models.
-            if fallback or not cross_folders or companion.model != 'Unknown':
+            if fallback or sequential or not cross_folders or companion.model != 'Unknown':
                 return False
         if ir.serial and companion.serial and ir.serial != companion.serial:
             return False
         a, b = times[ir.path], times[companion.path]
-        if fallback and (a is None or b is None):
+        if (fallback or sequential) and (a is None or b is None):
             return False
         if a is not None and b is not None and abs(a - b) > PAIR_TIME_TOLERANCE:
             return False
@@ -413,7 +415,8 @@ def pair_captures(files, *, cross_folders=False, metadata_fallback=False, cancel
         return True
 
     def link(companion, candidates, method):
-        valid = [ir for ir in candidates if compatible(ir, companion, fallback=method == 'Capture metadata')]
+        valid = [ir for ir in candidates if compatible(ir, companion, fallback=method == 'Capture metadata',
+                                                      sequential=method == 'M2EA consecutive counters')]
         if len(valid) > 1:
             # An exact time may disambiguate a counter reused on another
             # flight. Do not select the merely "nearest" ambiguous capture.
@@ -427,12 +430,14 @@ def pair_captures(files, *, cross_folders=False, metadata_fallback=False, cancel
             if ir.model != companion.model:
                 warnings[ir.path].append(f'{Path(companion.path).name}: camera model missing; matched by filename')
             return True
-        message = 'Ambiguous companions: no guessed pairing' if len(valid) > 1 else 'Conflicting metadata: companion not paired'
+        message = ('Ambiguous companions: no guessed pairing' if len(valid) > 1 else
+                   'M2EA consecutive counters: missing or conflicting capture/aircraft metadata; companion not paired'
+                   if method == 'M2EA consecutive counters' else 'Conflicting metadata: companion not paired')
         for ir in valid or candidates:
             warnings[ir.path].append(message)
         return False
 
-    pending = []
+    pending, sequential_pending = [], []
     for companion in companions:
         if cancelled():
             return None
@@ -444,6 +449,33 @@ def pair_captures(files, *, cross_folders=False, metadata_fallback=False, cancel
             # Metadata fallback is for missing filename matches, not for
             # bypassing a conflicting/ambiguous stronger filename match.
             pending.append(companion)
+        if (companion.model == 'M2EA' and companion.role == 'RGB' and number
+                and not any(ir.model == 'M2EA' for ir in candidates)):
+            # Do not bypass an ambiguous/conflicting same-model shared-counter
+            # match. A different model using that number is not an M2EA match.
+            suffix = ROLE_SUFFIX.search(Path(companion.path).stem)
+            if suffix and suffix.group(1).upper() in ('W', 'V'):
+                sequential_pending.append(companion)
+    sequential_targets = {ir.path for ir in infrared if ir.model == 'M2EA' and not links[ir.path]['RGB']}
+    sequential_attempted = set()
+    for companion in sequential_pending:
+        if cancelled():
+            return None
+        key, number, _ = identities[companion.path]
+        next_key = (f'capture:{int(number) + 1}' if cross_folders else
+                    f'{key.rsplit("_", 1)[0]}_{int(number) + 1}')
+        candidates = []
+        for ir in groups.get((scopes[companion.path], next_key), []):
+            suffix = ROLE_SUFFIX.search(Path(ir.path).stem)
+            if (ir.model == 'M2EA' and not ir.issue and suffix and suffix.group(1).upper() == 'T'
+                    and ir.path in sequential_targets):
+                candidates.append(ir)
+        if candidates:
+            link(companion, candidates, 'M2EA consecutive counters')
+            sequential_attempted.add(companion.path)
+    # A successful, conflicting or ambiguous consecutive-counter match is
+    # stronger than renamed-file metadata. Never reuse that RGB in fallback.
+    pending = [companion for companion in pending if companion.path not in sequential_attempted]
     if metadata_fallback:
         # Timestamp-indexed lookup avoids quadratic scans of large projects.
         fallback_links = defaultdict(lambda: defaultdict(list))
@@ -484,7 +516,8 @@ def pair_captures(files, *, cross_folders=False, metadata_fallback=False, cancel
                                       pairing_method=' + '.join(sorted(methods[ir.path])) or 'IR only'))
     for file in files:
         if file.path not in used:
-            reason = ('No unique thermal companion with a matching filename/capture number and camera metadata.',)
+            reason = ('No unique thermal companion with matching filename/capture number '
+                      '(or M2EA consecutive counters) and camera metadata.',)
             captures.append(ImportCapture(rgb=file, warnings=reason, pairing_method='Unmatched') if file.role == 'RGB' else
                             ImportCapture(zoom=(file,), warnings=reason, pairing_method='Unmatched') if file.role == 'Zoom' else
                             ImportCapture(other=file, pairing_method='Unmatched'))

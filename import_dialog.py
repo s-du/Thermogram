@@ -5,7 +5,7 @@ from pathlib import Path
 from threading import Event
 
 from PyQt6.QtCore import QObject, QPointF, QRectF, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QImage, QImageReader, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QColor, QIcon, QImage, QImageReader, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QProgressBar, QPushButton,
@@ -16,6 +16,7 @@ from tools.import_catalog import (ImportSources, build_processed_images, dimensi
                                   image_summary_rows, scan_folder, scan_sources)
 from utils.picture_navigation import PictureListModel, ThumbnailDelegate, ThumbnailGridView, ThumbnailWorker
 from utils.ui import ImageGraphicsView
+import resources as res
 
 
 CAPTURE_ROLE = 320
@@ -124,7 +125,7 @@ class ImportSourceDialog(QDialog):
         edit.setPlaceholderText('Choose a folder…')
         edit.setClearButtonEnabled(True)
         browse = QPushButton('Browse…')
-        browse.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_DirOpenIcon))
+        browse.setIcon(QIcon(res.find('img/svg_icons/browse.svg')))
         browse.clicked.connect(lambda: self._browse(edit, label))
         row.addWidget(edit, 1)
         row.addWidget(browse)
@@ -531,7 +532,7 @@ class FolderImportDialog(QDialog):
         self.status.setText(f'{result.file_count:,} JPEG files · {supported:,} thermal captures · '
                             f'{len(models)} camera models · {len(result.captures) - supported:,} non-importable cards. '
                             'Pairing uses the shared capture number (not the per-camera filename timestamp), '
-                            'camera model and metadata—not file order.' +
+                            'or consecutive RGB→IR counters for M2EA, checked against camera metadata—not file order.' +
                             (f' {result.ignored_count:,} non-JPEG files skipped.' if result.ignored_count else ''))
         self.rgb_correction.setEnabled(any(capture.rgb and capture.importable for capture in result.captures))
         self.rgb_correction.setChecked(any(capture.model == 'M5T' and capture.rgb for capture in result.captures))

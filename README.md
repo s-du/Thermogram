@@ -127,7 +127,13 @@ matches remain separate cards with explanations. Original-layout scans preserve
 flight-folder boundaries; organized-layout scans can pair across the explicitly
 selected source folders. Organized files with role-specific prefixes still match
 by their shared counter. Fully renamed files can use a unique capture-metadata
-match, but conflicting counters or known camera models are never overridden.
+match, but conflicting counters or known camera models are never overridden by
+metadata-only matching. M2EA also supports its per-file numbering scheme: `DJI_0212_W` can
+match `DJI_0213_T`. This M2EA-only secondary rule requires consecutive RGB→IR
+counters, original `_W`/`_V` and `_T` suffixes, matching camera models, capture
+times within five seconds, and compatible aircraft serials. Shared-counter
+matches take priority; missing timestamps or ambiguous companions are not
+guessed. The Summary pane identifies these matches as **M2EA consecutive counters**.
 Unchanged non-numbered names can also match by their common stem. No lists are
 paired by sorted file position. Zoom files remain available as source references,
 not radiometric data.

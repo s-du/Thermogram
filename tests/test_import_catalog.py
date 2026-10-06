@@ -145,6 +145,185 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(filename_identity('DJI_20261006073848_0005_T.JPG')[2], '2026-10-06T07:38:48')
         self.assertEqual(filename_identity('Roof_A_IR.jpg')[0], 'roof_a')
 
+    def test_mixed_screenshot_m2ea_per_file_numbers_form_two_stacks(self):
+        files = [photo('flight/DJI_20230707093832_0022_T.JPG'),
+                 photo('flight/DJI_20230707093832_0022_W.JPG', role='RGB'),
+                 photo('flight/DJI_20230707093837_0023_T.JPG'),
+                 photo('flight/DJI_20230707093837_0023_W.JPG', role='RGB')]
+        for wide, thermal, stamp in ((212, 213, '2023-02-15T07:39:33'),
+                                     (214, 215, '2023-02-15T07:39:40')):
+            files.extend([photo(f'flight/DJI_{wide:04d}_W.JPG', 'M2EA', 'RGB',
+                                size=(8000, 6000), capture_time=stamp),
+                          photo(f'flight/DJI_{thermal:04d}_T.JPG', 'M2EA', capture_time=stamp)])
+        result = pair_captures(files)
+        self.assertEqual(len(result), 4)
+        self.assertTrue(all(item.stack_tag == 'IR + RGB' for item in result))
+        m2ea = [item for item in result if item.model == 'M2EA']
+        self.assertEqual([Path(item.rgb_path).stem for item in m2ea], ['DJI_0212_W', 'DJI_0214_W'])
+        self.assertTrue(all(item.pairing_method == 'M2EA consecutive counters' for item in m2ea))
+        self.assertTrue(all(item.resolution_tags == ('RGB 8K', 'IR standard') for item in m2ea))
+        self.assertEqual([item.metadata() for item in result],
+                         [item.metadata() for item in pair_captures(files[::-1])])
+        self.assertIn(('Pairing', 'M2EA consecutive counters'), image_summary_rows(m2ea[0]))
+
+    def test_m2ea_single_consecutive_pair_allows_capture_time_rounding_and_v_suffix(self):
+        for suffix in ('W', 'v'):
+            files = [photo('a/DJI_0213_T.JPG', 'M2EA', capture_time='2023-02-15T07:39:34'),
+                     photo(f'a/dji_00212_{suffix}.jpeg', 'M2EA', 'RGB', capture_time='2023-02-15T07:39:33')]
+            with self.subTest(suffix=suffix):
+                self.assertEqual(pair_captures(files)[0].stack_tag, 'IR + RGB')
+
+    def test_m2ea_shared_counter_matches_take_priority_over_consecutive_counters(self):
+        stamp = '2023-02-15T07:39:33'
+        files = [photo('a/DJI_0212_W.JPG', 'M2EA', 'RGB', capture_time=stamp),
+                 photo('a/DJI_0212_T.JPG', 'M2EA', capture_time=stamp),
+                 photo('a/DJI_0213_T.JPG', 'M2EA', capture_time=stamp)]
+        result = pair_captures(files)
+        shared = next(item for item in result if item.path.endswith('0212_T.JPG'))
+        self.assertEqual(shared.pairing_method, 'Capture number')
+        self.assertTrue(shared.rgb)
+        self.assertIsNone(next(item for item in result if item.path.endswith('0213_T.JPG')).rgb)
+        # A failed stronger match must not be redirected to another capture.
+        files[0].serial, files[1].serial, files[2].serial = 'one', 'two', 'one'
+        self.assertTrue(all(item.rgb is None for item in pair_captures(files) if item.ir))
+
+    def test_m2ea_consecutive_pair_never_displaces_rgb_already_matched_to_target(self):
+        stamp = '2023-02-15T07:39:33'
+        files = [photo('a/DJI_0213_T.JPG', 'M2EA', capture_time=stamp),
+                 photo('a/DJI_0213_W.JPG', 'M2EA', 'RGB', capture_time=stamp),
+                 photo('a/DJI_0212_W.JPG', 'M2EA', 'RGB', capture_time=stamp)]
+        result = pair_captures(files)
+        self.assertEqual(len(result), 2)
+        self.assertTrue(next(item for item in result if item.ir).rgb_path.endswith('0213_W.JPG'))
+
+    def test_m2ea_consecutive_rule_requires_camera_time_and_aircraft_agreement(self):
+        stamp = '2023-02-15T07:39:33'
+        for change in ({'model': 'M3T'}, {'model': 'Unknown'}, {'serial': 'other'},
+                       {'capture_time': '2023-02-15T07:39:39'}, {'capture_time': '2023-02-16T07:39:33'},
+                       {'capture_time': ''}, {'capture_time': 'bad date'}):
+            with self.subTest(change=change):
+                ir = photo('a/DJI_0213_T.JPG', 'M2EA', serial='aircraft', capture_time=stamp)
+                rgb = photo('a/DJI_0212_W.JPG', 'M2EA', 'RGB', serial='aircraft', capture_time=stamp)
+                for key, value in change.items():
+                    setattr(rgb, key, value)
+                result = pair_captures([ir, rgb])
+                self.assertEqual(len(result), 2)
+                self.assertIsNone(next(item for item in result if item.ir).rgb)
+        ir.capture_time, rgb.capture_time, rgb.serial = '', stamp, 'aircraft'
+        self.assertIsNone(next(item for item in pair_captures([ir, rgb]) if item.ir).rgb)
+        self.assertIn('missing or conflicting', next(item for item in pair_captures([ir, rgb]) if item.ir).warnings[0])
+
+    def test_m2ea_consecutive_pair_preserves_original_folder_and_filename_prefix_boundaries(self):
+        stamp = '2023-02-15T07:39:33'
+        ir = photo('flight_a/DJI_0213_T.JPG', 'M2EA', capture_time=stamp)
+        for path in ('flight_b/DJI_0212_W.JPG', 'flight_a/OTHER_0212_W.JPG'):
+            with self.subTest(path=path):
+                self.assertEqual(len(pair_captures([ir, photo(path, 'M2EA', 'RGB', capture_time=stamp)])), 2)
+
+    def test_m2ea_consecutive_pair_does_not_shift_across_missing_files(self):
+        stamp = '2023-02-15T07:39:33'
+        files = [photo('a/DJI_0212_W.JPG', 'M2EA', 'RGB', capture_time=stamp),
+                 photo('a/DJI_0215_T.JPG', 'M2EA', capture_time=stamp),
+                 photo('a/DJI_0216_W.JPG', 'M2EA', 'RGB', capture_time=stamp),
+                 photo('a/DJI_0217_T.JPG', 'M2EA', capture_time=stamp)]
+        result = pair_captures(files)
+        self.assertEqual(len(result), 3)
+        self.assertIsNone(next(item for item in result if item.path.endswith('0215_T.JPG')).rgb)
+        self.assertTrue(next(item for item in result if item.path.endswith('0217_T.JPG')).rgb_path.endswith('0216_W.JPG'))
+
+    def test_m2ea_consecutive_rule_requires_original_role_suffixes_and_rgb_before_ir(self):
+        stamp = '2023-02-15T07:39:33'
+        for wide, thermal in (('DJI_0214_W.JPG', 'DJI_0213_T.JPG'),
+                              ('visible_0212.JPG', 'thermal_0213.JPG'),
+                              ('DJI_0212_RGB.JPG', 'DJI_0213_IR.JPG')):
+            with self.subTest(wide=wide, thermal=thermal):
+                files = [photo('IR/' + thermal, 'M2EA', capture_time=stamp),
+                         photo('RGB/' + wide, 'M2EA', 'RGB', capture_time=stamp)]
+                self.assertEqual(len(pair_captures(files, cross_folders=True, metadata_fallback=True)), 2)
+        for model in NATIVE_IR:
+            if model != 'M2EA':
+                files = [photo('a/DJI_0213_T.JPG', model, capture_time=stamp),
+                         photo('a/DJI_0212_W.JPG', model, 'RGB', capture_time=stamp)]
+                self.assertEqual(len(pair_captures(files)), 2)
+
+    def test_m2ea_duplicate_consecutive_rgb_companions_remain_ambiguous(self):
+        stamp = '2023-02-15T07:39:33'
+        files = [photo('a/DJI_0213_T.JPG', 'M2EA', capture_time=stamp),
+                 photo('a/DJI_0212_W.JPG', 'M2EA', 'RGB', capture_time=stamp),
+                 photo('a/DJI_0212_V.JPG', 'M2EA', 'RGB', capture_time=stamp)]
+        result = pair_captures(files)
+        self.assertEqual(len(result), 3)
+        ir = next(item for item in result if item.ir)
+        self.assertIsNone(ir.rgb)
+        self.assertIn('Ambiguous RGB', ir.warnings[0])
+
+    def test_m2ea_reused_consecutive_counters_use_time_and_serial_not_nearest_match(self):
+        stamp = '2023-02-15T07:39:33'
+        files = [photo('IR/a/DJI_0213_T.JPG', 'M2EA', capture_time=stamp, serial='one'),
+                 photo('IR/b/DJI_0213_T.JPG', 'M2EA', capture_time=stamp, serial='two'),
+                 photo('RGB/DJI_0212_W.JPG', 'M2EA', 'RGB', capture_time=stamp, serial='two')]
+        result = pair_captures(files, cross_folders=True, metadata_fallback=True)
+        self.assertEqual(next(item for item in result if item.ir and item.rgb).ir.serial, 'two')
+        files[0].serial = files[1].serial = files[2].serial = ''
+        self.assertTrue(all(item.rgb is None for item in pair_captures(files, cross_folders=True) if item.ir))
+        files[1].capture_time = '2023-02-15T07:39:36'
+        self.assertEqual(next(item for item in pair_captures(files, cross_folders=True) if item.ir and item.rgb).path,
+                         files[0].path)
+        files[0].capture_time = '2023-02-15T07:39:34'
+        self.assertTrue(all(item.rgb is None for item in pair_captures(files, cross_folders=True) if item.ir))
+
+    def test_other_drone_using_same_number_does_not_block_valid_m2ea_consecutive_pair(self):
+        stamp = '2023-02-15T07:39:33'
+        files = [photo('a/DJI_0212_T.JPG', 'M3T', capture_time=stamp),
+                 photo('a/DJI_0213_T.JPG', 'M2EA', capture_time=stamp),
+                 photo('a/DJI_0212_W.JPG', 'M2EA', 'RGB', capture_time=stamp)]
+        result = pair_captures(files)
+        self.assertEqual(len(result), 2)
+        self.assertTrue(next(item for item in result if item.model == 'M2EA').rgb)
+        self.assertIsNone(next(item for item in result if item.model == 'M3T').rgb)
+
+    def test_m2ea_consecutive_companion_is_not_reused_or_redirected_by_metadata_fallback(self):
+        stamp = '2023-02-15T07:39:33'
+        files = [photo('IR/DJI_0213_T.JPG', 'M2EA', capture_time=stamp),
+                 photo('IR/renamed_thermal.JPG', 'M2EA', capture_time=stamp),
+                 photo('RGB/DJI_0212_W.JPG', 'M2EA', 'RGB', capture_time=stamp)]
+        result = pair_captures(files, cross_folders=True, metadata_fallback=True)
+        self.assertEqual(len(result), 2)
+        self.assertTrue(next(item for item in result if item.path == files[0].path).rgb)
+        self.assertIsNone(next(item for item in result if item.path == files[1].path).rgb)
+        # Failed consecutive metadata must not redirect the RGB to the renamed IR.
+        files[0].serial, files[1].serial, files[2].serial = 'one', 'two', 'two'
+        result = pair_captures(files, cross_folders=True, metadata_fallback=True)
+        self.assertTrue(all(item.rgb is None for item in result if item.ir))
+        # Nor should ambiguity be bypassed by matching renamed files afterwards.
+        files[0].serial = files[1].serial = files[2].serial = ''
+        files.append(photo('IR/duplicate/DJI_0213_T.JPG', 'M2EA', capture_time=stamp))
+        result = pair_captures(files, cross_folders=True, metadata_fallback=True)
+        self.assertTrue(all(item.rgb is None for item in result if item.ir))
+
+    def test_m2ea_original_and_organized_header_scans_support_per_file_numbers(self):
+        with tempfile.TemporaryDirectory(dir=RUNTIME) as folder:
+            root = Path(folder)
+            ir, rgb = root / 'IR', root / 'RGB'
+            ir.mkdir()
+            rgb.mkdir()
+            for number, role in ((212, 'W'), (213, 'T'), (214, 'W'), (215, 'T')):
+                write_photo(root / f'DJI_{number:04d}_{role}.JPG', model='MAVIC2-ENTERPRISE-ADVANCED',
+                            size=(640, 512) if role == 'T' else (400, 300))
+            with patch('PIL.JpegImagePlugin.JpegImageFile.load', side_effect=AssertionError('Pixel decode')), \
+                 patch('tools.core.read_dji_image', side_effect=AssertionError('SDK')):
+                result = scan_folder(root)
+            self.assertEqual(len(result.captures), 2)
+            self.assertTrue(all(item.stack_tag == 'IR + RGB' for item in result.captures))
+            for path in root.glob('*.JPG'):
+                path.rename((ir if path.stem.endswith('_T') else rgb) / path.name)
+            self.assertEqual(len(scan_folder(root).captures), 4)
+            sources = ImportSources('organized', ir_folder=str(ir), rgb_folder=str(rgb))
+            result = scan_sources(sources)
+            self.assertEqual(len(result.captures), 2)
+            self.assertTrue(all(item.pairing_method == 'M2EA consecutive counters' for item in result.captures))
+            self.assertIsNone(scan_sources(sources, cancelled=lambda: True))
+
     def test_organized_counter_match_survives_role_specific_renaming_without_metadata(self):
         files = [photo('IR/thermal_0005.JPG'), photo('RGB/visible_0005.JPG', role='RGB')]
         result = pair_captures(files, cross_folders=True, metadata_fallback=True)
