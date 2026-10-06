@@ -17,6 +17,8 @@ from PyQt6.QtWidgets import QGraphicsEllipseItem, QGraphicsTextItem
 from PyQt6.QtGui import QImage, QPainter, QPixmap
 import subprocess
 from types import SimpleNamespace
+from threading import Lock
+import hashlib
 from utils.ui import AnnotationLabel, annotation_marker, configure_annotation_item
 
 
@@ -294,7 +296,10 @@ def read_dji_image(img_in, raw_out, param={'emissivity': 0.95, 'distance': 5, 'h
             universal_newlines=True,
             stdout=subprocess.PIPE,  # Capture standard output
             stderr=subprocess.PIPE,  # Capture standard error
-            shell=True
+            # Execute the native SDK directly: spaces, Unicode and '&' in
+            # flight-folder names must remain literal paths, not cmd syntax.
+            shell=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
         )
 
         _tlog(f"dji_irp.exe: {(time.perf_counter() - t0) * 1000:.1f} ms ({os.path.basename(str(img_in))})")
@@ -305,14 +310,15 @@ def read_dji_image(img_in, raw_out, param={'emissivity': 0.95, 'distance': 5, 'h
         print("STDERR:")
         print(result.stderr)"""
 
-        # Check if the subprocess completed successfully
-        if result.returncode != 0:
-            print("An error occurred in the subprocess.")
-    except Exception as e:
-        print(f"An exception occurred while running the subprocess: {e}")
-
-    image = Image.open(img_in)
-    exif = image.info['exif']
+    except OSError as exc:
+        raise RuntimeError(f'Could not run DJI SDK for {os.path.basename(str(img_in))}: {exc}') from exc
+    if result.returncode != 0:
+        detail = ((result.stderr or '') + '\n' + (result.stdout or '')).strip()
+        exit_code = result.returncode - 2 ** 32 if result.returncode >= 2 ** 31 else result.returncode
+        raise RuntimeError(f'DJI SDK rejected {os.path.basename(str(img_in))} '
+                           f'(exit {exit_code}): {detail[-1500:]}')
+    with Image.open(img_in) as image:
+        exif = image.info.get('exif')
 
     return exif
 
@@ -358,7 +364,18 @@ def infer_raw_dimensions(raw_path: Path) -> tuple[int, int]:
     return int(best_rows), int(best_cols)
 
 
+_RAW_EXTRACTION_LOCKS = tuple(Lock() for _ in range(32))
+
+
 def extract_raw_data(param, ir_img_path, undistorder_ir):
+    # SDK writes beside the source. Browsing while exporting the same capture
+    # must not read/delete another job's temporary RAW file.
+    key = hashlib.sha256(os.path.normcase(os.path.abspath(ir_img_path)).encode()).digest()[0]
+    with _RAW_EXTRACTION_LOCKS[key % len(_RAW_EXTRACTION_LOCKS)]:
+        return _extract_raw_data(param, ir_img_path, undistorder_ir)
+
+
+def _extract_raw_data(param, ir_img_path, undistorder_ir):
 
     # Step 1: Create raw file
     _, filename = os.path.split(str(ir_img_path))
@@ -637,6 +654,15 @@ class DroneModel:
             raise ValueError(f"Unsupported DJI thermal camera model: {name!r}")
 
         self.rgb_undistorder = CameraUndistorter(self.rgb_xml_path)
+        # Default offsets were measured on the bundled wide reference photo,
+        # which may differ from the RGB lens XML's calibration resolution.
+        sample_name = 'M2EA' if name == 'MAVIC2-ENTERPRISE-ADVANCED' else 'M5T' if name == 'M5TS' else name
+        reference = res.find(f'img/{sample_name}_RGB.JPG')
+        if os.path.isfile(reference):
+            with Image.open(reference) as sample:
+                self.alignment_reference_size = tuple(sample.size)
+        else:
+            self.alignment_reference_size = self.rgb_undistorder.calibration_size
 
 
 class ProcessedIm:
@@ -729,6 +755,9 @@ class ProcessedIm:
 
     @property
     def gps_latlon(self):
+        metadata = getattr(self, 'source_metadata', None)
+        if metadata is not None and 'gps' in metadata:
+            return metadata['gps']
         if self._gps_latlon is None:
             self._gps_latlon = extract_gps_latlon_from_exif(self.exif)
         return self._gps_latlon

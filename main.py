@@ -31,6 +31,7 @@ import numpy as np
 from pathlib import Path
 from multiprocessing import freeze_support
 from functools import wraps
+from collections import Counter
 from PIL import Image
 from matplotlib import cm as mpl_cm
 import matplotlib.colors as mpl_colors
@@ -40,6 +41,8 @@ from matplotlib import colormaps as mpl_colormaps
 import widgets as wid
 import resources as res
 import dialogs as dia
+from import_dialog import FolderImportDialog, ImportBuildWorker, ImportSourceDialog
+from analytics_dialog import AnalyticsDialog
 
 from tools import thermal_tools as tt
 from tools.report_tools import create_word_report
@@ -49,6 +52,7 @@ from utils.exceptions import ThermogramError, FileOperationError
 from utils.ui import annotation_export_layout, apply_application_font
 from utils.picture_navigation import PictureNavigationWidget
 from utils.annotations import measurement_items
+from tools.import_catalog import compact_image_metadata
 
 
 _TIMING_ENABLED = str(os.environ.get("THERMOGRAM_TIMING", "")).strip().lower() in {"1", "true", "yes", "on"}
@@ -310,6 +314,7 @@ class DroneIrWindow(QMainWindow):
             self._enable_scroll_for_docks()
             self._setup_ortho_action()
             self._setup_picture_navigation()
+            self._setup_analytics_action()
 
             # Set up range slider
             self.range_slider = wid.QRangeSlider(tt.COLORMAPS[0])
@@ -432,6 +437,41 @@ class DroneIrWindow(QMainWindow):
     def _refresh_navigation_annotations(self):
         if hasattr(self, 'picture_navigation'):
             self.picture_navigation.model.refresh_annotations(self.active_image)
+
+    def _setup_analytics_action(self):
+        self.actionAnalytics = QAction('Analytics', self)
+        self.actionAnalytics.setObjectName('actionAnalytics')
+        self.actionAnalytics.setToolTip('Project-wide measurement statistics and histogram comparisons')
+        self.actionAnalytics.setEnabled(False)
+        # Keep the measurement tools together, without joining their exclusive
+        # drawing-mode action group. Analytics also works in RGB/dual views.
+        actions = self.toolBar.actions()
+        after_polyline = actions[actions.index(self.actionPolyline_meas) + 1]
+        self.toolBar.insertAction(after_polyline, self.actionAnalytics)
+
+    @analysis_tool_status('Analytics')
+    def show_analytics(self, _checked=False):
+        if not self.images:
+            return
+        dialog = AnalyticsDialog(self.images, self.ir_imgs, self.temp_unit, self)
+        dialog.locateAnnotation.connect(self._locate_analytics_annotation)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _locate_analytics_annotation(self, image_index, annotation):
+        if not 0 <= image_index < len(self.images):
+            return
+        if image_index != self.active_image:
+            self.comboBox_img.setCurrentIndex(image_index)
+        # Failed SDK navigation restores the old image; never select an item
+        # belonging to the failed capture in that viewer.
+        if self.work_image is not self.images[image_index]:
+            return
+        self.tabWidget.setCurrentIndex(0)
+        self.comboBox_view.setCurrentIndex(0)
+        self.dockWidget_3.show()
+        self.dockWidget_3.raise_()
+        self.select_annotation(annotation)
 
     def _setup_ortho_action(self) -> None:
         """Create and place orthomosaic loading action in File menu/toolbar."""
@@ -748,6 +788,7 @@ class DroneIrWindow(QMainWindow):
             self.actionSpot_meas.triggered.connect(self.point_meas)
             self.actionLine_meas.triggered.connect(self.line_meas)
             self.actionPolyline_meas.triggered.connect(self.polyline_meas)
+            self.actionAnalytics.triggered.connect(self.show_analytics)
             self.actionHand_selector.triggered.connect(self.hand_pan)
             self.action3D_temperature.triggered.connect(self.show_viz_threed)
             self.actionFind_maxima.triggered.connect(self.find_maxima)
@@ -2330,149 +2371,133 @@ class DroneIrWindow(QMainWindow):
         self.update_progress(nb=100, text="Status: Orthomosaic loaded")
 
     def load_folder_phase1(self):
-        """Open a folder dialog and initiate the folder loading process.
-
-        This is phase 1 of the folder loading process, which handles:
-        1. Opening a folder selection dialog
-        2. Validating the selected folder
-        3. Setting up project directories
-        4. Initiating phase 2 of the loading process
-        """
-        # Warning message (new project)
-        if self.list_rgb_paths != []:
-            qm = QMessageBox
-            reply = qm.question(self, '', "Are you sure ? It will create a new project",
-                                qm.StandardButton.Yes | qm.StandardButton.No)
-
-            if reply == qm.StandardButton.Yes:
-                # reset all data
-                self.full_reset()
-
-            else:
+        """Review a metadata catalog before changing the current project."""
+        initial_sources = getattr(self, '_last_import_sources', None)
+        while True:
+            source_dialog = ImportSourceDialog(self, initial_sources=initial_sources)
+            if not source_dialog.exec():
+                source_dialog.deleteLater()
                 return
-
-        # Get the image folder from the user
-        folder = str(QFileDialog.getExistingDirectory(self, "Select Directory"))
-
-        # Detect and organize images
-        if not folder == '':  # if user cancel selection, stop function
-            t_total = _PerfTimer("load_folder_phase1")
-            self.is_ortho_mode = False
-            self.main_folder = folder
-            self.app_folder = get_next_available_folder(self.main_folder)
-
-            # Update json path
-            self.json_file = os.path.join(self.app_folder, 'data.json')
-
-            # Update status
-            text_status = 'loading images...'
-            self.update_progress(nb=0, text=text_status)
-
-            # Identify content of the folder
-            t_scan = _PerfTimer("scan folder")
-            self.list_rgb_paths, self.list_ir_paths, self.list_z_paths = tt.list_th_rgb_images_from_res(self.main_folder)
-            t_scan.stop(extra=f"ir={len(self.list_ir_paths)} rgb={len(self.list_rgb_paths)}")
-
-            if not self.list_ir_paths:
-                QMessageBox.warning(
-                    self,
-                    "No thermal images",
-                    "No supported DJI thermal images were found in the selected folder."
-                )
-                self.update_progress(nb=0, text="Status: No thermal images found")
+            sources = source_dialog.sources()
+            source_dialog.deleteLater()
+            initial_sources = sources
+            folder = sources.project_folder
+            review = FolderImportDialog(folder, self, sources=sources)
+            accepted = review.exec()
+            if review.change_sources_requested:
+                review.deleteLater()
+                continue
+            if not accepted:
+                review.deleteLater()
                 return
-
-            # Create some sub folders for storing images
-            self.original_th_img_folder = os.path.join(self.app_folder, ORIGIN_TH_FOLDER)
-            self.rgb_crop_img_folder = os.path.join(self.app_folder, RGB_CROPPED_FOLDER)
-            self.custom_images_folder = os.path.join(self.app_folder, CUSTOM_IMAGES_FOLDER)
-
-            # If the sub folders do not exist, create them
-            if not os.path.exists(self.app_folder):
-                os.mkdir(self.app_folder)
-            if not os.path.exists(self.original_th_img_folder):
-                os.mkdir(self.original_th_img_folder)
-            if not os.path.exists(self.rgb_crop_img_folder):
-                os.mkdir(self.rgb_crop_img_folder)
-            if not os.path.exists(self.custom_images_folder):
-                os.mkdir(self.custom_images_folder)
-
-            # Get drone model
-            t_model = _PerfTimer("init drone model")
-            drone_name = tt.get_drone_model(self.list_ir_paths[0])
-            self.drone_model = tt.DroneModel(drone_name)
-            t_model.stop(extra=str(drone_name))
-
-            self.correct_rgb_distortion = False
-            if self.list_rgb_paths:
-                correction_box = QMessageBox(self)
-                correction_box.setWindowTitle("RGB lens correction")
-                correction_box.setIcon(QMessageBox.Icon.Information)
-                correction_box.setText("Correct RGB lens deformation during processing?")
-                correction_box.setInformativeText(
-                    "The camera calibration for this drone will be applied to RGB "
-                    "previews, alignment and composites. Original DJI images remain "
-                    "untouched and the corrected images keep their original dimensions."
-                )
-                is_m5t = drone_name in ('M5T', 'M5TS')
-                checkbox_text = "Correct RGB lens deformations"
-                if is_m5t:
-                    checkbox_text += " (recommended)"
-                correction_checkbox = QCheckBox(checkbox_text)
-                correction_checkbox.setChecked(is_m5t)
-                correction_box.setCheckBox(correction_checkbox)
-                correction_box.setStandardButtons(QMessageBox.StandardButton.Ok)
-                correction_box.exec()
-                self.correct_rgb_distortion = correction_checkbox.isChecked()
-
-            # Create 'undistorder' based on drone model
-            t_undis = _PerfTimer("init undistorter")
-            self.ir_undistorder = tt.CameraUndistorter(self.drone_model.ir_xml_path)
-            t_undis.stop()
-
-            # Create dictionary with main information
+            captures = review.selected_captures()
+            correct_rgb = review.rgb_correction.isChecked()
+            review.deleteLater()
+            break
+        if not captures:
+            return
+        if self.images and QMessageBox.question(
+                self, 'New project', 'Import the selection as a new project? The current project will be closed.',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        app_folder = get_next_available_folder(folder)
+        crop_folder = os.path.join(app_folder, RGB_CROPPED_FOLDER)
+        busy = QProgressDialog('Preparing camera calibrations and image objects…', 'Cancel', 0, 0, self)
+        busy.setWindowTitle('Prepare import')
+        busy.setWindowModality(Qt.WindowModality.WindowModal)
+        prepared, failures = [], []
+        worker = ImportBuildWorker(captures, crop_folder, correct_rgb)
+        def ready(_, images):
+            if worker.cancelled.is_set():
+                return
+            prepared.extend(images)
+            busy.accept()
+        def failed(_, message):
+            if worker.cancelled.is_set():
+                return
+            failures.append(message)
+            busy.reject()
+        worker.signals.ready.connect(ready)
+        worker.signals.failed.connect(failed)
+        worker.signals.message.connect(busy.setLabelText)
+        busy.canceled.connect(worker.cancelled.set)
+        busy.canceled.connect(busy.reject)
+        self.__pool.start(worker)
+        outcome = busy.exec()
+        worker.cancelled.set()
+        worker.signals.ready.disconnect(ready)
+        worker.signals.failed.disconnect(failed)
+        worker.signals.message.disconnect(busy.setLabelText)
+        busy.deleteLater()
+        if failures:
+            QMessageBox.warning(self, 'Import failed', failures[0])
+        if outcome != QDialog.DialogCode.Accepted or not prepared:
+            return
+        # Commit only after a valid selection and successful preparation. A
+        # cancelled scan/import leaves the existing project and sources intact.
+        try:
+            for path in (app_folder, crop_folder, os.path.join(app_folder, ORIGIN_TH_FOLDER),
+                         os.path.join(app_folder, CUSTOM_IMAGES_FOLDER)):
+                os.makedirs(path, exist_ok=True)
             dictionary = {
-                "Drone model": drone_name,
-                "Number of image pairs": str(len(self.list_ir_paths)),
-                "rgb_paths": self.list_rgb_paths,
-                "ir_paths": self.list_ir_paths,
-                "zoom_paths": self.list_z_paths,
-                "correct_rgb_distortion": self.correct_rgb_distortion,
+                'schema_version': 2, 'Drone models': sorted({capture.model for capture in captures}),
+                'Drone model': prepared[0].drone_model.name if len({capture.model for capture in captures}) == 1 else 'Mixed cameras',
+                'Number of image pairs': str(len(prepared)),
+                'rgb_paths': [image.rgb_path_original for image in prepared],
+                'ir_paths': [image.path for image in prepared],
+                'zoom_paths': [path for image in prepared for path in image.zoom_paths],
+                'captures': [image.source_metadata for image in prepared],
+                'correct_rgb_distortion': correct_rgb,
+                'import_sources': {'layout': sources.layout, 'folders': dict(sources.roots)},
             }
-            self.write_json(dictionary)  # store original images paths in a JSON
+            json_file = os.path.join(app_folder, 'data.json')
+            with open(json_file, 'w', encoding='utf-8') as file:
+                json.dump(dictionary, file, indent=2)
+        except OSError as exc:
+            QMessageBox.warning(self, 'Cannot create project', str(exc))
+            return
+        self.full_reset()
+        self._last_import_sources = sources
+        self.main_folder, self.app_folder, self.json_file = folder, app_folder, json_file
+        self.original_th_img_folder = os.path.join(app_folder, ORIGIN_TH_FOLDER)
+        self.rgb_crop_img_folder = crop_folder
+        self.custom_images_folder = os.path.join(app_folder, CUSTOM_IMAGES_FOLDER)
+        self.correct_rgb_distortion = correct_rgb
+        self.images = prepared
+        self.list_ir_paths = dictionary['ir_paths']
+        # Empty slots are intentional: correspondence is per capture, never
+        # reconstructed by zipping independently sorted lists.
+        self.list_rgb_paths = dictionary['rgb_paths']
+        self.list_z_paths = dictionary['zoom_paths']
+        self.load_folder_phase2()
 
-            text_status = 'preparing project...'
-            self.update_progress(nb=10, text=text_status)
-
-            # does it have RGB?
-            if not self.list_rgb_paths:
-                print('No RGB here!')
-                self.has_rgb = False
-                self.load_folder_phase2()
-                t_total.stop(extra="no rgb")
-
-            else:
-                    text_status = 'creating rgb miniatures...'
-                    self.update_progress(nb=20, text=text_status)
-
-                    self._timing_rgb_mini_start = time.perf_counter()
-
-                    worker_1 = tt.RunnerMiniature(self.list_rgb_paths, self.drone_model, 60, self.rgb_crop_img_folder,
-                                                  20,
-                                                  100,
-                                                  correct_rgb_distortion=self.correct_rgb_distortion)
-                    worker_1.signals.progressed.connect(lambda value: self.update_progress(value))
-                    worker_1.signals.messaged.connect(lambda string: self.update_progress(text=string))
-
-                    self.__pool.start(worker_1)
-                    def _on_mini_done():
-                        if hasattr(self, "_timing_rgb_mini_start"):
-                            dt_ms = (time.perf_counter() - self._timing_rgb_mini_start) * 1000
-                            _tlog(f"rgb miniatures: {dt_ms:.1f} ms")
-                        self.load_folder_phase2()
-                        t_total.stop(extra="with rgb")
-
-                    worker_1.signals.finished.connect(_on_mini_done)
+    def _sync_current_image_capabilities(self):
+        """RGB tools and calibration aliases follow the image, not the folder."""
+        image = self.work_image
+        self.has_rgb = bool(image and (getattr(image, 'rgb_path_original', '') or
+                                      getattr(image, 'is_ortho', False) and getattr(image, 'rgb_path', '')))
+        if image is not None and hasattr(image, 'drone_model'):
+            self.drone_model = image.drone_model
+            self.ir_undistorder = getattr(image, 'undistorder_ir', None)
+        for widget in (self.checkBox_edges, self.pushButton_edge_options, self.actionCompose,
+                       self.actionCreate_edge_mix, self.actionDetect_object, self.tab_2,
+                       self.comboBox_dual_rgb_resolution):
+            widget.setEnabled(self.has_rgb)
+        self.pushButton_match.setEnabled(self.has_rgb and not self.is_ortho_mode)
+        self.edges = self.checkBox_edges.isChecked() and self.has_rgb
+        if not self.has_rgb and self.tabWidget.currentIndex() == 1:
+            self.tabWidget.setCurrentIndex(0)
+        rgb_indices = (1,) if self.is_ortho_mode else (1, 2)
+        if not self.has_rgb and self.comboBox_view.currentIndex() in rgb_indices:
+            with QSignalBlocker(self.comboBox_view):
+                self.comboBox_view.setCurrentIndex(0)
+        for index in rgb_indices:
+            item = self.comboBox_view.model().item(index)
+            if item is not None:
+                item.setEnabled(self.has_rgb)
+        if not self.has_rgb:
+            self._dual_rgb_request_id = getattr(self, '_dual_rgb_request_id', 0) + 1
+            self._dual_rgb_pending = None
 
     def load_folder_phase2(self, skip_update_list=False):
         """Execute phase 2 of folder loading process for thermal images.
@@ -2540,6 +2565,7 @@ class DroneIrWindow(QMainWindow):
         self.actionLine_meas.setEnabled(True)
         self.actionPolyline_meas.setEnabled(True)
         self.action3D_temperature.setEnabled(True)
+        self.actionAnalytics.setEnabled(bool(self.images))
         self.actionFind_maxima.setEnabled(True)
         self.actionProcess_all.setEnabled(not self.is_ortho_mode)
         self.actionCreate_anim.setEnabled(True)
@@ -2551,14 +2577,7 @@ class DroneIrWindow(QMainWindow):
             self.actionFlight_map.setEnabled(True)
 
         # RGB condition
-        if self.has_rgb:
-            self.checkBox_edges.setEnabled(True)
-            self.pushButton_edge_options.setEnabled(True)
-            self.actionCompose.setEnabled(True)
-            self.actionCreate_edge_mix.setEnabled(True)
-            self.pushButton_match.setEnabled(not self.is_ortho_mode)
-            self.tab_2.setEnabled(True)
-            self.actionDetect_object.setEnabled(True)
+        self._sync_current_image_capabilities()
 
         print('all action enabled!')
 
@@ -2613,7 +2632,7 @@ class DroneIrWindow(QMainWindow):
             self.actionPolyline_meas.setEnabled(bool(self.images) and self.tabWidget.currentIndex() == 0)
             self.action3D_temperature.setEnabled(True)
             self.actionFind_maxima.setEnabled(True)
-            self.actionCompose.setEnabled(True)
+            self.actionCompose.setEnabled(self.has_rgb)
             self.dockWidget.setEnabled(True)
 
     def update_img_list(self):
@@ -2629,48 +2648,25 @@ class DroneIrWindow(QMainWindow):
         """
         try:
             self.ir_folder = self.main_folder
-            if self.has_rgb:
-                self.rgb_folder = self.rgb_crop_img_folder
-                self.rgb_imgs = []
-                for p in self.list_rgb_paths:
-                    base = os.path.basename(p)
-                    self.rgb_imgs.append(base[:-4] + 'crop.JPG')
+            self.rgb_folder = self.rgb_crop_img_folder
+            self.rgb_imgs = [os.path.basename(image.rgb_path) for image in self.images]
 
             # list thermal images (no physical copies; keep original files)
             self.ir_imgs = [os.path.basename(p) for p in self.list_ir_paths]
+            repeated_names = Counter(name.casefold() for name in self.ir_imgs)
+            self.ir_imgs = [os.path.relpath(path, self.main_folder) if repeated_names[name.casefold()] > 1 else name
+                            for path, name in zip(self.list_ir_paths, self.ir_imgs)]
             self.n_imgs = len(self.ir_imgs)
 
             if self.n_imgs > 1:
                 self.pushButton_right.setEnabled(True)
-
-            # update progress
-            self.update_progress(nb=5, text='Creating image objects....')
-
-            # Create an image object for each picture
-            for i, im in enumerate(self.ir_imgs):
-                if self.n_imgs == 1:
-                    progress = 100  # or any other value that makes sense in your context
-                else:
-                    progress = 5 + (95 * i) / (self.n_imgs - 1)
-                self.update_progress(nb=progress, text=f'Creating image object {i}/{self.n_imgs}')
-
-                if self.has_rgb:
-                    print(f'image {i}: Has rgb!')
-                    image = tt.ProcessedIm(self.list_ir_paths[i],
-                                           os.path.join(self.rgb_folder, self.rgb_imgs[i]),
-                                           self.list_rgb_paths[i], self.ir_undistorder, self.drone_model,
-                                           delayed_compute=True,
-                                           correct_rgb_distortion=self.correct_rgb_distortion)
-                else:
-                    image = tt.ProcessedIm(self.list_ir_paths[i], '', '', self.ir_undistorder,
-                                           self.drone_model, delayed_compute=True)
-                self.images.append(image)
 
             self.update_progress(nb=100, text=f'finalizing')
 
             # Define active image
             self.active_image = 0
             self.work_image = self.images[self.active_image]
+            self._sync_current_image_capabilities()
 
             # create histogram
             if self.hist_canvas is None:
@@ -2792,7 +2788,7 @@ class DroneIrWindow(QMainWindow):
                 os.makedirs(out_folder, exist_ok=True)
                 individual_settings = dialog.comboBox_export_mode.currentIndex() == 1
 
-                worker_1 = tt.RunnerDJI(5, 100, out_folder, [self.work_image], self.work_image, self.edges,
+                worker_1 = tt.RunnerDJI(5, 100, out_folder, [self.work_image], self.work_image, self.checkBox_edges.isChecked(),
                                         self.edge_params, individual_settings=individual_settings,
                                         undis=undis, zoom=zoom, naming_type=naming_type,
                                         file_format=format,
@@ -2803,6 +2799,7 @@ class DroneIrWindow(QMainWindow):
                                          temp_unit=self.temp_unit)
                 worker_1.signals.progressed.connect(lambda value: self.update_progress(value))
                 worker_1.signals.messaged.connect(lambda string: self.update_progress(text=string))
+                worker_1.signals.failed.connect(self._export_failed)
 
                 self.__pool.start(worker_1)
                 worker_1.signals.finished.connect(self.process_all_phase2)
@@ -2938,6 +2935,13 @@ class DroneIrWindow(QMainWindow):
                                                "correct_rgb_distortion",
                                                False,
                                            ), preselect_indices=preselect_indices)
+            missing_rgb = sum(not getattr(image, 'rgb_path_original', '') for image in self.images)
+            if missing_rgb:
+                dialog.label_current_settings.setText(dialog.label_current_settings.text() +
+                    f'\n{missing_rgb} IR-only captures: RGB/crop/side-by-side/PiP outputs are skipped for these.')
+            for row, image in enumerate(self.images):
+                item = dialog.list_model.item(row)
+                item.setToolTip(f'{getattr(image, "path", "")}\n{compact_image_metadata(image)}')
 
             if dialog.exec():
                 # Get selected images indices
@@ -2984,7 +2988,7 @@ class DroneIrWindow(QMainWindow):
                 out_folder = dialog.lineEdit.text()
                 individual_settings = dialog.comboBox_export_mode.currentIndex() == 1
 
-                worker_1 = tt.RunnerDJI(5, 100, out_folder, selected_images, self.work_image, self.edges,
+                worker_1 = tt.RunnerDJI(5, 100, out_folder, selected_images, self.work_image, self.checkBox_edges.isChecked(),
                                         self.edge_params, individual_settings=individual_settings,
                                         undis=undis, zoom=zoom, naming_type=naming_type,
                                         file_format=format,
@@ -2995,6 +2999,7 @@ class DroneIrWindow(QMainWindow):
                                         temp_unit=self.temp_unit)
                 worker_1.signals.progressed.connect(lambda value: self.update_progress(value))
                 worker_1.signals.messaged.connect(lambda string: self.update_progress(text=string))
+                worker_1.signals.failed.connect(self._export_failed)
 
                 self.__pool.start(worker_1)
                 worker_1.signals.finished.connect(self.process_all_phase2)
@@ -3005,6 +3010,10 @@ class DroneIrWindow(QMainWindow):
 
     def process_all_phase2(self):
         self.update_progress(nb=100, text="Status: Continue analyses!")
+
+    def _export_failed(self, message):
+        self.update_progress(nb=100, text='Status: Export failed')
+        QMessageBox.warning(self, 'Export failed', message)
 
     def full_reset(self):
         """
@@ -3103,6 +3112,7 @@ class DroneIrWindow(QMainWindow):
         self.actionLine_meas.setEnabled(False)
         self.actionPolyline_meas.setEnabled(False)
         self.action3D_temperature.setEnabled(False)
+        self.actionAnalytics.setEnabled(False)
         self.actionFind_maxima.setEnabled(False)
         self.actionProcess_all.setEnabled(False)
         self.actionCreate_anim.setEnabled(False)
@@ -3127,6 +3137,8 @@ class DroneIrWindow(QMainWindow):
 
     # IMAGE ALIGNMENT __________________________________________________________
     def image_matching(self):
+        if self.work_image is None or not self.has_rgb:
+            return
         temp_folder = os.path.join(self.app_folder, 'temp')
         if not os.path.exists(temp_folder):
             os.mkdir(temp_folder)
@@ -3145,19 +3157,25 @@ class DroneIrWindow(QMainWindow):
         if dialog.exec():
             zoom, y_off, x_off = dialog.theta
 
+            # Alignment is camera-specific. Never propagate a transform from
+            # one model to a different model in a mixed project.
+            eligible = [i for i, im in enumerate(self.images) if im.rgb_path_original
+                        and im.drone_model.name == self.work_image.drone_model.name]
             img_names = []
-            for im in self.images:
+            for i in eligible:
+                im = self.images[i]
                 try:
                     img_names.append(os.path.basename(im.path))
                 except Exception:
                     img_names.append(str(im.path))
 
-            selector = dia.DialogSelectImages(img_names, preselect_indices=[self.active_image], parent=self)
+            selector = dia.DialogSelectImages(img_names, preselect_indices=[eligible.index(self.active_image)], parent=self)
+            selector.setWindowTitle(f'Apply alignment · {self.work_image.drone_model.name} RGB captures only')
             if not selector.exec():
                 self.update_img_preview(refresh_dual=True)
                 return
 
-            selected = selector.get_selected_indices()
+            selected = [eligible[i] for i in selector.get_selected_indices()]
             if not selected:
                 self.update_img_preview(refresh_dual=True)
                 return
@@ -3166,25 +3184,15 @@ class DroneIrWindow(QMainWindow):
                 if idx < 0 or idx >= len(self.images):
                     continue
                 self.images[idx].zoom = zoom
-                self.images[idx].y_offset = y_off
-                self.images[idx].x_offset = x_off
-
-            print(f'Re-creating RGB crop with zoom {zoom} on {len(selected)} selected images')
-
-            text_status = 'creating rgb miniatures...'
-            self.update_progress(nb=20, text=text_status)
-
-            img_objects = [self.images[i] for i in selected if 0 <= i < len(self.images)]
-            worker_1 = tt.RunnerMiniature(self.list_rgb_paths, self.drone_model, 60,
-                                          self.rgb_crop_img_folder, 20,
-                                          100,
-                                          img_objects=img_objects,
-                                          overwrite_existing=True)
-            worker_1.signals.progressed.connect(lambda value: self.update_progress(value))
-            worker_1.signals.messaged.connect(lambda string: self.update_progress(text=string))
-
-            self.__pool.start(worker_1)
-            worker_1.signals.finished.connect(self.miniat_finish)
+                source_size = getattr(self.work_image, 'source_metadata', {}).get('rgb_size')
+                target_size = getattr(self.images[idx], 'source_metadata', {}).get('rgb_size')
+                scale_x = target_size[0] / source_size[0] if source_size and target_size else 1
+                scale_y = target_size[1] / source_size[1] if source_size and target_size else 1
+                self.images[idx].y_offset = y_off * scale_y
+                self.images[idx].x_offset = x_off * scale_x
+                self.images[idx].rgb_preview_path = ''
+            # Crops regenerate on demand, not for every selected image now.
+            self.miniat_finish()
 
     def miniat_finish(self):
         self.update_progress(nb=100, text='Ready...')
@@ -3212,16 +3220,26 @@ class DroneIrWindow(QMainWindow):
         request_id = getattr(self, "_dual_rgb_request_id", 0) + 1
         self._dual_rgb_request_id = request_id
         self._dual_rgb_pending = None
-        self.dual_viewer.load_images_from_path(
-            self.work_image.rgb_path, ir_path, preserve_navigation=preserve_navigation
-        )
+        preview = getattr(self.work_image, 'rgb_preview_path', '') or self.work_image.rgb_path
+        needs_preview = bool(getattr(self.work_image, 'rgb_path_original', '') and not os.path.isfile(preview))
+        if needs_preview:
+            placeholder = QPixmap(640, 512)
+            placeholder.fill(self.palette().window().color())
+            painter = QPainter(placeholder)
+            painter.setPen(self.palette().text().color())
+            painter.drawText(placeholder.rect(), Qt.AlignmentFlag.AlignCenter, 'Preparing matched RGB preview…')
+            painter.end()
+            self.dual_viewer.load_images_from_pixmaps(
+                placeholder, wid.DualViewer._load_display_pixmap(ir_path), preserve_navigation=preserve_navigation)
+        else:
+            self.dual_viewer.load_images_from_path(preview, ir_path, preserve_navigation=preserve_navigation)
         mode = self._dual_rgb_display_mode()
-        if mode == "color":
+        if mode == "color" and not needs_preview:
             return
         # Snapshot alignment values: editing alignment while a worker runs must
         # not cause a partially old/partially new crop to be published.
         self._dual_rgb_pending = (request_id, self.work_image, copy.copy(self.work_image), ir_path, mode)
-        self.statusbar.showMessage("Preparing full-resolution RGB view…")
+        self.statusbar.showMessage("Preparing matched RGB preview…" if mode == 'color' else "Preparing full-resolution RGB view…")
         self._start_dual_rgb_preview()
 
     def _start_dual_rgb_preview(self):
@@ -3244,6 +3262,8 @@ class DroneIrWindow(QMainWindow):
         if request[0] != self._dual_rgb_request_id or self.work_image is not request[1] or not self.has_rgb:
             return
         thermal = wid.DualViewer._load_display_pixmap(request[3])
+        if request[4] == 'color':
+            request[1].rgb_preview_path = getattr(request[2], 'rgb_preview_path', '')
         self.dual_viewer.load_images_from_pixmaps(
             QPixmap.fromImage(image), thermal, preserve_navigation=True
         )
@@ -3311,7 +3331,7 @@ class DroneIrWindow(QMainWindow):
 
     # EDGE OVERLAY _______________________________________________________________
     def activate_edges(self):
-        if self.checkBox_edges.isChecked():
+        if self.checkBox_edges.isChecked() and self.has_rgb:
             self.edges = True
         else:
             self.edges = False
@@ -3491,14 +3511,22 @@ class DroneIrWindow(QMainWindow):
         elif self.active_image >= len(self.images):
             self.active_image = len(self.images) - 1
 
+        # Validate/load before changing viewer ownership or UI state. A bad
+        # source must not strand the app on a new object with the old photo.
+        candidate = self.images[self.active_image]
+        old_param = copy.deepcopy(candidate.get_thermal_param())
+        radio_updated = self.checkBox_keep_radiometric.isChecked() and any(
+            old_param[key] != self.thermal_param.get(key) for key in old_param)
+        if radio_updated:
+            candidate.update_data_from_param(copy.deepcopy(self.thermal_param))
+        else:
+            candidate.ensure_data_loaded(reset_shown_values=True)
         self.skip_update = True
         # load stored data
-        self.work_image = self.images[self.active_image]
+        self.work_image = candidate
+        self._sync_current_image_capabilities()
         self.custom_images = list(getattr(self.work_image, "custom_images", []))
         self.custom_image_legend_params = list(getattr(self.work_image, "custom_image_legend_params", []))
-
-        # Lazy thermal data loading: only load when the image is visited/used
-        self.work_image.ensure_data_loaded(reset_shown_values=True)
 
         if not self.checkBox_keep_radiometric.isChecked():
             # load radiometric parameters from image and set the lineedit texts
@@ -3507,13 +3535,8 @@ class DroneIrWindow(QMainWindow):
             self.lineEdit_emissivity.setText(str(round(self.thermal_param['emissivity'], 2)))
             self.lineEdit_distance.setText(str(round(self.thermal_param['distance'], 2)))
             self.lineEdit_refl_temp.setText(str(round(self.thermal_param['reflection'], 2)))
-        else:
-            # compare new to old param
-            old_param = copy.deepcopy(self.work_image.get_thermal_param())
-            if any(old_param[key] != self.thermal_param.get(key) for key in old_param):
-                # assign a **copy** of the current radiometric parameters to the image
-                self.work_image.update_data_from_param(copy.deepcopy(self.thermal_param))
-                self.refresh_measurements_from_raw_data()
+        elif radio_updated:
+            self.refresh_measurements_from_raw_data()
 
         if not self.checkBox_keep_temp.isChecked():
             tmin, tmax, tmin_shown, tmax_shown = self.work_image.get_temp_data()
@@ -3583,6 +3606,7 @@ class DroneIrWindow(QMainWindow):
             return
 
         self.hand_pan()
+        previous_active, previous_image = self.active_image, self.work_image
         max_idx = len(self.images) - 1
 
         if direction == 'minus':
@@ -3609,7 +3633,19 @@ class DroneIrWindow(QMainWindow):
         self.picture_navigation.set_active(self.active_image)
 
         # remove all measurements and annotations and get new data
-        self.switch_image_data()
+        try:
+            self.switch_image_data()
+        except Exception as exc:
+            self.active_image, self.work_image = previous_active, previous_image
+            self.skip_update = False
+            with QSignalBlocker(self.comboBox_img):
+                self.comboBox_img.setCurrentIndex(previous_active)
+            self.picture_navigation.set_active(previous_active)
+            self._sync_current_image_capabilities()
+            self.pushButton_left.setEnabled(previous_active > 0)
+            self.pushButton_right.setEnabled(previous_active < self.n_imgs - 1)
+            QMessageBox.warning(self, 'Cannot load thermal capture', str(exc))
+            return
 
         self.update_img_preview()
 
@@ -3733,6 +3769,7 @@ class DroneIrWindow(QMainWindow):
             return
         if self.work_image is None:
             return
+        self._sync_current_image_capabilities()
 
         """
         Update what is shown in the viewer
@@ -3812,7 +3849,7 @@ class DroneIrWindow(QMainWindow):
     def prepare_box_measurements(self, rgb_rect):
         # Step 1: Get drone model info and IR image dimensions
         drone_model = self.work_image.drone_model
-        target_dim = drone_model.dim_undis_ir  # (width, height) of IR image
+        target_dim = self.work_image.dim_undis_ir  # actual undistorted SDK raster, not presentation JPEG
 
         # Step 2: Get the original RGB image dimensions
         rgb_image = QImage(tt.full_rgb_crop_path(self.work_image))
@@ -3919,6 +3956,7 @@ class DroneIrWindow(QMainWindow):
         add_icon(res.find('img/svg_icons/point.svg'), self.actionSpot_meas)
         add_icon(res.find('img/svg_icons/line.svg'), self.actionLine_meas)
         add_icon(res.find('img/svg_icons/polyline.svg'), self.actionPolyline_meas)
+        add_icon(res.find('img/svg_icons/measure.svg'), self.actionAnalytics)
         add_icon(res.find('img/svg_icons/delete_polyline.svg'), self.pushButton_delete_polylines)
         add_icon(res.find('img/svg_icons/compare.svg'), self.actionCompose)
         add_icon(res.find('img/svg_icons/edge_mix.svg'), self.actionCreate_edge_mix)

@@ -614,7 +614,7 @@ def create_word_report(
                 doc.add_paragraph(f"[Thermal image could not be displayed: {str(e)}]", style='Normal')
             
         # Add RGB image if available
-        if pim.rgb_path and os.path.exists(pim.rgb_path):
+        if getattr(pim, 'rgb_path_original', '') or (pim.rgb_path and os.path.exists(pim.rgb_path)):
             doc.add_heading('RGB Image', level=3)
             try:
                 # Try to safely add the RGB image

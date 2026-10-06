@@ -10,6 +10,7 @@ import json
 import tempfile
 from threading import Lock
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import Counter
 from types import SimpleNamespace
 from PIL import Image, ImageOps, ImageFilter
 from matplotlib import cm, colormaps as mpl_colormaps, pyplot as plt
@@ -105,6 +106,37 @@ def read_rgb_for_export(img_obj, undistort_rgb=False):
 
 
 _RGB_CROP_LOCKS = tuple(Lock() for _ in range(16))
+
+
+def ensure_rgb_preview(img_obj):
+    """Create only the visited image's reduced crop, never a native RGB crop."""
+    if getattr(img_obj, 'is_ortho', False):
+        return img_obj.rgb_path
+    source = img_obj.rgb_path_original
+    source_stat = os.stat(source)
+    settings = (source, source_stat.st_size, source_stat.st_mtime_ns, img_obj.zoom,
+                img_obj.x_offset, img_obj.y_offset, img_obj.dim_undis_ir,
+                getattr(img_obj, 'correct_rgb_distortion', False))
+    key = hashlib.sha256(repr(settings).encode('utf-8')).hexdigest()[:24]
+    directory = os.path.dirname(img_obj.rgb_path)
+    destination = os.path.join(directory, f'rgb_preview_{key}.JPG')
+    with _RGB_CROP_LOCKS[int(key[:2], 16) % len(_RGB_CROP_LOCKS)]:
+        if not os.path.isfile(destination):
+            rgb = read_rgb_for_processing(img_obj, reduction=2)
+            if rgb is None:
+                raise ValueError(f'Could not read RGB image: {source}')
+            params = SimpleNamespace(dim_undis_ir=img_obj.dim_undis_ir, zoom=img_obj.zoom,
+                                     x_offset=img_obj.x_offset / 2, y_offset=img_obj.y_offset / 2)
+            crop = match_rgb_custom_parameters_zoom(rgb, params)
+            if crop is None or not crop.size:
+                raise ValueError(f'Empty RGB preview crop: {source}')
+            scale = min(.6, 2048 / max(crop.shape[:2]))
+            crop = cv2.resize(crop, (max(1, round(crop.shape[1] * scale)),
+                                    max(1, round(crop.shape[0] * scale))), interpolation=cv2.INTER_AREA)
+            os.makedirs(directory, exist_ok=True)
+            cv_write_all_path(crop, destination, extension='JPG')
+    img_obj.rgb_preview_path = destination
+    return destination
 
 
 def full_rgb_crop_path(img_obj, undistort_rgb=None):
@@ -401,6 +433,7 @@ class RunnerSignals(QtCore.QObject):
     progressed = QtCore.pyqtSignal(int)
     messaged = QtCore.pyqtSignal(str)
     finished = QtCore.pyqtSignal()
+    failed = QtCore.pyqtSignal(str)
 
 
 def _legend_colormap(custom_params):
@@ -694,6 +727,16 @@ def export_side_by_side(img_object, ir_path, dest_path, file_format='PNG', inclu
     cv_write_all_path(composed, dest_path, extension=file_format)
 
 
+def unique_export_names(paths, file_format):
+    """Keep human filenames, disambiguating repeated names across flights."""
+    names = [os.path.splitext(os.path.basename(str(path)))[0] or f'thermal_{i:04d}'
+             for i, path in enumerate(paths)]
+    counts = Counter(name.casefold() for name in names)
+    return [f'{name}_{hashlib.sha256(str(path).encode()).hexdigest()[:8]}_{i}' + '.' + file_format
+            if counts[name.casefold()] > 1 else name + '.' + file_format
+            for i, (name, path) in enumerate(zip(names, paths))]
+
+
 class RunnerDJI(QtCore.QRunnable):
     def __init__(self, start, stop, out_folder, img_objects, ref_im, edges, edges_params, individual_settings=False,
                  undis=False, zoom=1, naming_type='rename', file_format='PNG', list_of_ir_export=['IR'],
@@ -744,6 +787,19 @@ class RunnerDJI(QtCore.QRunnable):
             self.radio_param = None
 
     def run(self):
+        try:
+            self._run()
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+
+    def _run(self):
+        sources = [getattr(img, 'rgb_path_original', '') or getattr(img, 'path', '')
+                   if self.naming_type == 'match_rgb' else getattr(img, 'path', '') for img in self.img_objects]
+        ir_names = unique_export_names(sources, self.file_format)
+        rgb_names = unique_export_names([getattr(img, 'rgb_path_original', '') for img in self.img_objects], self.file_format)
+        skipped = sum(not getattr(img, 'rgb_path_original', '') for img in self.img_objects)
+        if skipped and (self.list_of_rgb_export or 'PICPIC' in self.list_of_ir_export):
+            self.signals.messaged.emit(f'{skipped} IR-only captures: RGB derivatives will be skipped')
         # Create necessary subfolders upfront to avoid repeated I/O operations
         ir_subfolder = os.path.join(self.dest_folder, 'IR_Images')
         os.makedirs(ir_subfolder, exist_ok=True)
@@ -773,6 +829,11 @@ class RunnerDJI(QtCore.QRunnable):
 
         # Define a worker function for parallel execution
         def process_image(i, img):
+            # Do not permanently load every unvisited SDK raster into the
+            # project while exporting thousands of images. A temporary copy
+            # holds this job's working arrays; visited images keep their cache.
+            if getattr(img, 'has_data', True) is False:
+                img = copy.copy(img)
             if i <= 9:
                 prefix = '000'
             elif i <= 99:
@@ -784,22 +845,17 @@ class RunnerDJI(QtCore.QRunnable):
 
             iter = int(i * (self.stop - self.start) / len(self.img_objects))
 
-            self.signals.progressed.emit(self.start + iter)
+            self.signals.progressed.emit(int(self.start + iter))
             self.signals.messaged.emit(f'Processing image {i}/{len(self.img_objects)} with DJI SDK')
 
             # Naming the file according to naming convention
             if self.naming_type == 'rename':
                 name = f'thermal_{prefix}{i}.' + self.file_format
-            elif self.naming_type == 'keep_ir':
-                img_path = img.path
-                _, filename = os.path.split(str(img_path))
-                name = filename[:-3] + self.file_format
-            elif self.naming_type == 'match_rgb':
-                img_path = img.rgb_path_original
-                _, filename = os.path.split(str(img_path))
-                name = filename[:-3] + self.file_format
+            else:
+                name = ir_names[i]
 
             dest_path = os.path.join(ir_subfolder, name)
+            has_rgb = bool(getattr(img, 'rgb_path_original', ''))
 
             # Resolve per-image or global params
             if self.individual_settings:
@@ -814,6 +870,7 @@ class RunnerDJI(QtCore.QRunnable):
                     "col_low": img.user_lim_col_low,
                     "post_process": img.post_process
                 }
+                custom_params = {key: value for key, value in custom_params.items() if value is not None}
             else:
                 radio_param = self.radio_param
                 custom_params = self.custom_params
@@ -821,20 +878,23 @@ class RunnerDJI(QtCore.QRunnable):
             # Process raw data for IR image
             process_raw_data(img,
                              dest_path,
-                             edges=self.edges,
+                             edges=self.edges and has_rgb,
                              radio_param=radio_param,
                              edge_params=self.edges_params,
                              custom_params=custom_params,
                              undis=self.undis,
                              zoom=self.zoom,
                              change_shown=False)
+            if self.individual_settings:
+                custom_params.setdefault('tmin', img.tmin_shown)
+                custom_params.setdefault('tmax', img.tmax_shown)
 
             # Export IR TIFF if needed
             if tiff_subfolder:
                 dest_path_tiff = os.path.join(tiff_subfolder, name)
                 process_raw_data(img,
                                  dest_path_tiff,
-                                 edges=self.edges,
+                                 edges=self.edges and has_rgb,
                                  radio_param=radio_param,
                                  edge_params=self.edges_params,
                                  custom_params=custom_params,
@@ -844,14 +904,13 @@ class RunnerDJI(QtCore.QRunnable):
                                  change_shown=False)
 
             # Export Pic-in-Pic if needed
-            if picpic_subfolder:
+            if picpic_subfolder and has_rgb:
                 picpic_path = os.path.join(picpic_subfolder, name)
                 insert_th_in_rgb(img, dest_path, picpic_path, img, self.file_format)
 
             # Export RGB Image if needed
-            if rgb_subfolder:
-                _, rgb_name = os.path.split(img.rgb_path_original)
-                rgb_path = os.path.join(rgb_subfolder, rgb_name[:-3] + self.file_format)
+            if rgb_subfolder and has_rgb:
+                rgb_path = os.path.join(rgb_subfolder, rgb_names[i])
                 if self.undistort_rgb:
                     rgb_image = read_rgb_for_export(img, undistort_rgb=True)
                     save_rgb_export(
@@ -871,17 +930,16 @@ class RunnerDJI(QtCore.QRunnable):
 
             # Export RGB Crop if needed
             export_rgb_crop = None
-            if rgb_crop_subfolder:
-                _, crop_name = os.path.split(img.rgb_path)
+            if rgb_crop_subfolder and has_rgb:
                 export_rgb_crop = rgb_crop_for_export(
                     img,
                     undistort_rgb=self.undistort_rgb,
                 )
-                rgb_crop_path = os.path.join(rgb_crop_subfolder, crop_name[:-3] + self.file_format)
+                rgb_crop_path = os.path.join(rgb_crop_subfolder, os.path.splitext(name)[0] + '_RGB_crop.' + self.file_format)
                 cv_write_all_path(export_rgb_crop, rgb_crop_path, extension=self.file_format)
 
             # Export side-by-side (RGB crop left, IR right)
-            if side_by_side_subfolder:
+            if side_by_side_subfolder and has_rgb:
                 if export_rgb_crop is None:
                     export_rgb_crop = rgb_crop_for_export(
                         img,
@@ -914,7 +972,9 @@ class RunnerDJI(QtCore.QRunnable):
                 cv_write_all_path(cv_ir_export, dest_path, extension=self.file_format)
 
         # Use ThreadPoolExecutor to process images in parallel
-        with ThreadPoolExecutor() as executor:
+        # Native 8K RGB decodes and DJI processes are memory-heavy. Bounded
+        # concurrency avoids launching one per CPU on large mixed datasets.
+        with ThreadPoolExecutor(max_workers=2) as executor:
             futures = [executor.submit(process_image, i, img) for i, img in enumerate(self.img_objects)]
             for future in as_completed(futures):
                 future.result()  # To raise any exceptions that occurred during processing
@@ -971,7 +1031,7 @@ class RunnerMiniature(QtCore.QRunnable):
             iter = i * (self.stop - self.start) / nb_im
 
             # update progress
-            self.signals.progressed.emit(self.start + iter)
+            self.signals.progressed.emit(int(self.start + iter))
             self.signals.messaged.emit(f'Pre-processing image {i}/{nb_im}')
 
             # Step 1: Reading the image
@@ -989,7 +1049,9 @@ class RunnerMiniature(QtCore.QRunnable):
             _, file = os.path.split(rgb_path)
             stem, _ = os.path.splitext(file)
             new_name = stem + 'crop.JPG'
-            dest_path = os.path.join(self.dest_crop_folder, new_name)
+            dest_path = item.rgb_path if self.img_objects is not None else os.path.join(self.dest_crop_folder, new_name)
+            if not rgb_path:
+                return
             if os.path.exists(dest_path) and not self.overwrite_existing:
                 return
 
@@ -1033,29 +1095,49 @@ class RunnerMiniature(QtCore.QRunnable):
 
             # print(f"Iteration {i} - Total iteration time: {time.time() - iter_start_time} seconds")
 
-        with ThreadPoolExecutor() as executor:
-            for i, item in enumerate(items):
-                executor.submit(process_image, i, item)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(process_image, i, item) for i, item in enumerate(items)]
+            for future in as_completed(futures):
+                future.result()
 
         self.signals.finished.emit()
 
 
 # EXPORT FUNCTIONS __________________________________________________
 def create_video(images, video_name, fps):
-    images.sort()  # Sort the images if needed
-
-    # Determine the width and height from the first image
+    if not images:
+        raise ValueError('No images selected for the animation')
+    images = sorted(images)
     frame = cv_read_all_path(images[0])
-    height, width, layers = frame.shape
+    if frame is None:
+        raise ValueError(f'Could not read animation frame: {images[0]}')
+    height, width = frame.shape[:2]
+    # Codecs require one fixed (normally even) raster. Mixed cameras otherwise
+    # silently lose frames when native thermal dimensions differ.
+    width, height = width + width % 2, height + height % 2
 
     # Initialize video writer
     fourcc = cv2.VideoWriter_fourcc(*'MJPG')  # For mp4 videos
     video = cv2.VideoWriter(video_name, fourcc, fps, (width, height))
 
-    for image in images:
-        video.write(cv_read_all_path(image))
-
-    video.release()
+    try:
+        if not video.isOpened():
+            raise RuntimeError(f'Could not create animation: {video_name}')
+        for image in images:
+            frame = cv_read_all_path(image)
+            if frame is None:
+                raise ValueError(f'Could not read animation frame: {image}')
+            if frame.shape[:2] != (height, width):
+                scale = min(width / frame.shape[1], height / frame.shape[0])
+                dimensions = (max(1, min(width, round(frame.shape[1] * scale))),
+                              max(1, min(height, round(frame.shape[0] * scale))))
+                resized = cv2.resize(frame, dimensions, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+                frame = np.zeros((height, width, 3), dtype=np.uint8)
+                x, y = (width - dimensions[0]) // 2, (height - dimensions[1]) // 2
+                frame[y:y + dimensions[1], x:x + dimensions[0]] = resized
+            video.write(frame)
+    finally:
+        video.release()
 
 
 # LENS RELATED METHODS (DRONE SPECIFIC) __________________________________________________
@@ -1504,13 +1586,15 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
             custom_params = dict(custom_data)
 
     if radio_param:
-        img_object.update_data_from_param(radio_param, reset_shown_values=change_shown)
+        img_object.update_data_from_param(radio_param, reset_shown_values=change_shown or
+                                         img_object.tmin_shown is None or img_object.tmax_shown is None)
 
     if not img_object.has_data:
         if radio_param:
             img_object.update_data_from_param(radio_param, reset_shown_values=change_shown)
         else:
-            img_object.update_data_from_param(img_object.thermal_param, reset_shown_values=change_shown)
+            img_object.update_data_from_param(img_object.thermal_param, reset_shown_values=change_shown or
+                                             img_object.tmin_shown is None or img_object.tmax_shown is None)
     # data
     if undis:
         im = img_object.raw_data_undis
@@ -1717,7 +1801,7 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
 
 
     # check if edges need to be added (parameter 'edge' is a boolean)
-    if edges:
+    if edges and (getattr(img_object, 'rgb_path_original', '') or getattr(img_object, 'is_ortho', False)):
         ed_met, ed_col, ed_bil, ed_blur, ed_bl_sz, ed_op = edge_params
         drone_model = img_object.drone_model
         cv_match_rgb_img = cv_read_all_path(full_rgb_crop_path(img_object))

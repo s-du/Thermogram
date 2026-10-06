@@ -936,8 +936,8 @@ class FullRGBPreviewWorker(QRunnable):
 
     def run(self):
         try:
-            path = tt.full_rgb_crop_path(self.img_object)
-            image = DualViewer._load_display_image(path, max_dim=None, processing=self.mode)
+            path = tt.ensure_rgb_preview(self.img_object) if self.mode == 'color' else tt.full_rgb_crop_path(self.img_object)
+            image = DualViewer._load_display_image(path, max_dim=2048 if self.mode == 'color' else None, processing=self.mode)
             if image.isNull():
                 raise ValueError("Could not load the full-resolution RGB crop")
             self.signals.ready.emit(image)

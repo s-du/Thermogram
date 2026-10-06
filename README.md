@@ -46,6 +46,7 @@ The app offers the following key features:
     - Optional calibration-based RGB lens correction during folder import
 - Measurement and Analysis
     - Spot, line, polyline and rectangle measurements
+    - Project-wide Analytics table with column filters, histogram comparisons and CSV export
     - Advanced maxima detection (local maxima and minima)
     - Grounded-DINO for object detection
     - Segment Anything (SAM) for object segmentation
@@ -69,6 +70,93 @@ still selects all pictures by default. Thumbnails load on demand in the backgrou
 with a bounded cache, without reading thermal data or creating full-size RGB crops.
 Use the size slider to adjust the grid, and **Views → Picture navigation** to restore
 the dock if it has been closed.
+
+### Measurement analytics
+
+The **Analytics** toolbar button (bar-chart icon) combines spot, line, polyline
+and rectangle measurements from every imported picture, including hidden ones.
+It reports native IR sample counts and array/matrix dimensions, average, minimum,
+maximum and population standard deviation in the current temperature unit.
+Invalid/NoData temperatures do not contribute to statistics; empty measurements
+show a dash instead of a misleading zero. Statistics use current loaded thermal
+data when available, without changing annotations or loading unvisited pictures.
+
+Click a column title to sort, or its arrow to select values and set optional
+numeric bounds. Filters combine across columns; the search field narrows the
+whole table. Ctrl/Shift-select rows, then right-click **Show histogram…** to
+compare lines, polylines and rectangles using shared temperature bins. Spots
+remain in the table but are excluded from distributions. Bar heights can show
+percentages (default) or sample counts. Full series names and colors appear in
+the key below the plot. Double-click a table row to return to its annotation.
+
+**Export CSV** saves the filtered table, selected statistics or selected raw
+temperature samples. The histogram dialog also exports its exact bin counts and
+percentages. Raw sample CSVs retain matrix row/column and array index, including
+invalid entries marked as such. Exports use UTF-8 with BOM for Excel, explicit
+units and source paths; work in the background and do not replace an existing
+file on failure/cancellation. Closing the exporting dialog cancels an active
+export. Ctrl+C copies the selected table rows with headings.
+
+### Smart folder import and mixed cameras
+
+Folder import first asks how your pictures are stored:
+
+- **Original DJI layout**: choose the copied SD-card/flight folder. IR, RGB-wide
+  and zoom companions stay together within each flight subfolder.
+- **Organized data**: choose the separate IR and RGB folders and, if necessary,
+  a separate zoom folder. Uncheck RGB for an IR-only project. Zoom images in the
+  RGB folder are detected automatically. Project outputs are placed in a new
+  Thermogram folder inside the selected IR folder (or original DJI folder).
+
+The app then scans JPEG headers in the background and opens a review grid.
+Each card is a thermal capture with its matching RGB-wide and zoom companions.
+Badges distinguish IR-only, RGB + IR, and RGB + IR + zoom stacks, RGB 4K/8K, and
+standard/UHD thermal JPEGs. The details pane lists every companion and its actual
+dimensions. Group by camera model or capture date, search, and check the captures
+to include. Inclusion remains intact when changing groups or filters. RGB/zoom-only,
+unsupported and unreadable files are shown for inspection but cannot be imported
+without a supported thermal photo. **Change source folders…** returns to the
+first step without changing the existing project.
+
+Pairing prioritizes the shared capture counter: `_0005_T` is thermal, `_0005_W`
+or `_0005_V` is wide RGB, and `_0005_Z` is zoom. A per-camera timestamp before
+that counter need not be identical; differences of up to five seconds are
+tolerated. Matching also checks camera model and aircraft serial when available.
+Dates/times distinguish reused counters from different flights; ambiguous
+matches remain separate cards with explanations. Original-layout scans preserve
+flight-folder boundaries; organized-layout scans can pair across the explicitly
+selected source folders. Organized files with role-specific prefixes still match
+by their shared counter. Fully renamed files can use a unique capture-metadata
+match, but conflicting counters or known camera models are never overridden.
+Unchanged non-numbered names can also match by their common stem. No lists are
+paired by sorted file position. Zoom files remain available as source references,
+not radiometric data.
+
+Different supported camera models can coexist in one project. Each image retains
+its own calibration, alignment and source metadata; calibrations are shared only
+between images of the same model. RGB lens correction uses the matching camera
+calibration. Default offsets and applied alignments scale between 4K and 8K RGB
+sources. Alignment propagation is restricted to the current camera model. UHD
+JPEGs are tagged as presentation images: temperature processing still uses the
+SDK's native thermal raster. Resolution tags come from actual file dimensions,
+not assumed camera capabilities (notably, the M30T wide camera is 4K; its zoom
+camera can be 8K, according to [DJI's specifications](https://enterprise.dji.com/matrice-30/specs)).
+
+Import does not generate RGB crops for the entire dataset. Small thumbnails load
+only near the visible grid, RGB previews are created in the background for the
+visited image, and native-resolution RGB crops remain on demand. Header scanning
+seeks past large radiometric blocks rather than loading them into memory. Cancelling a
+scan or review does not close the current project. Batch export skips RGB-only
+derivatives for IR-only captures, and disambiguates duplicate filenames from
+different flights. Only the first selected thermal image is validated at import;
+the others are SDK-loaded when needed. Batch export uses bounded worker buffers
+instead of retaining raw arrays for every unvisited picture.
+The Pictures dock displays model/resolution below thumbnails
+and has a collapsible **Summary** pane for capture time, source dimensions, GPS,
+altitude and aircraft serial when recorded. Capture times are taken from metadata
+or DJI filenames, never the filesystem modification date.
+Animation exports normalize differently sized camera frames onto a fixed canvas
+without distorting their aspect ratio or silently dropping frames.
 
 ### Analysis visibility and selection
 

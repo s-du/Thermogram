@@ -8,16 +8,18 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import QColor, QIcon, QImage, QImageReader, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QHBoxLayout, QLabel, QListView, QMenu, QPushButton,
-    QSlider, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSlider, QStyle, QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget,
 )
 
 from utils.ui import graphics_view_stylesheet
+from tools.import_catalog import compact_image_metadata, image_summary_rows
 
 
 THUMBNAIL_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 ANNOTATIONS_ROLE = THUMBNAIL_ROLE + 1
 ACTIVE_ROLE = THUMBNAIL_ROLE + 2
 THUMBNAIL_STATE_ROLE = THUMBNAIL_ROLE + 3
+METADATA_ROLE = THUMBNAIL_ROLE + 4
 ANNOTATION_FIELDS = ('meas_point_list', 'meas_line_list', 'meas_rect_list', 'meas_polyline_list')
 
 
@@ -90,12 +92,14 @@ class PictureListModel(QAbstractListModel):
             image = self.images[row]
             counts = [len(getattr(image, field, ()) or ()) for field in ANNOTATION_FIELDS]
             detail = f'{counts[0]} spots · {counts[1]} lines · {counts[2]} areas · {counts[3]} polylines'
-            return f'{self.names[row]}\n{annotation_count(image)} annotations ({detail})' + (
+            return f'{self.names[row]}\n{compact_image_metadata(image)}\n{getattr(image, "path", "")}\n' + f'{annotation_count(image)} annotations ({detail})' + (
                 '\nCurrently open in the viewer' if row == self.active_row else '')
         if role == ANNOTATIONS_ROLE:
             return annotation_count(self.images[row])
         if role == ACTIVE_ROLE:
             return row == self.active_row
+        if role == METADATA_ROLE:
+            return compact_image_metadata(self.images[row])
         if role == THUMBNAIL_STATE_ROLE:
             return ('unavailable' if self._cache[row].isNull() else 'ready') if row in self._cache else 'loading'
         if role in (Qt.ItemDataRole.DecorationRole, THUMBNAIL_ROLE):
@@ -146,15 +150,18 @@ class PictureListModel(QAbstractListModel):
         while self._queue and len(self._workers) < self.WORKER_LIMIT:
             row = self._queue.popleft()
             generation = self._generation
-            image = self.images[row]
-            # Float orthomosaic TIFFs may not have a Qt preview decoder.
-            paths = [str(getattr(image, field, '') or '') for field in
-                     (('rgb_path', 'path') if getattr(image, 'is_ortho', False) else ('path', 'rgb_path'))]
-            worker = ThumbnailWorker(generation, row, [path for path in paths if path],
-                                     lambda gen=generation: gen != self._generation)
+            worker = self.create_thumbnail_worker(generation, row)
             self._workers[(generation, row)] = worker
             worker.signals.ready.connect(self._thumbnail_ready)
             self._pool.start(worker)
+
+    def create_thumbnail_worker(self, generation, row):
+        image = self.images[row]
+        # Float orthomosaic TIFFs may not have a Qt preview decoder.
+        paths = [str(getattr(image, field, '') or '') for field in
+                 (('rgb_path', 'path') if getattr(image, 'is_ortho', False) else ('path', 'rgb_path'))]
+        return ThumbnailWorker(generation, row, [path for path in paths if path],
+                               lambda gen=generation: gen != self._generation)
 
     def _thumbnail_ready(self, generation, row, image):
         self._workers.pop((generation, row), None)
@@ -203,7 +210,7 @@ class ThumbnailDelegate(QStyledItemDelegate):
         painter.setBrush(tint)
         painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 6, 6)
         metrics = option.fontMetrics
-        image_rect = rect.adjusted(6, 6, -6, -(metrics.height() * 2 + 13))
+        image_rect = rect.adjusted(6, 6, -6, -(metrics.height() * 3 + 15))
         painter.setBrush(palette.window())
         painter.drawRoundedRect(image_rect, 4, 4)
         pixmap = index.data(THUMBNAIL_ROLE)
@@ -221,6 +228,11 @@ class ThumbnailDelegate(QStyledItemDelegate):
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                          metrics.elidedText(str(index.data()), Qt.TextElideMode.ElideMiddle, int(text_rect.width())))
         footer = text_rect.translated(0, metrics.height() + 2)
+        painter.setPen(palette.placeholderText().color())
+        painter.drawText(footer, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                         metrics.elidedText(str(index.data(METADATA_ROLE) or ''),
+                                            Qt.TextElideMode.ElideRight, int(footer.width())))
+        footer = footer.translated(0, metrics.height() + 2)
         painter.setPen(accent if active else palette.placeholderText().color())
         painter.drawText(footer, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                          f'{index.row() + 1}  ·  Viewing' if active else str(index.row() + 1))
@@ -285,7 +297,7 @@ class ThumbnailGridView(QListView):
 
     def set_thumbnail_size(self, width):
         self.setIconSize(QSize(width, round(width * .75)))
-        self.setGridSize(QSize(width + 20, round(width * .75) + self.fontMetrics().height() * 2 + 33))
+        self.setGridSize(QSize(width + 20, round(width * .75) + self.fontMetrics().height() * 3 + 37))
         self.schedule_thumbnails()
 
     def schedule_thumbnails(self, *_):
@@ -360,7 +372,7 @@ class ThumbnailGridView(QListView):
             painter.setPen(self.palette().placeholderText().color())
             painter.drawText(self.viewport().rect().adjusted(20, 20, -20, -20),
                              Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
-                             'Import an image folder\nto browse your pictures here.')
+                             getattr(self, 'empty_text', 'Import an image folder\nto browse your pictures here.'))
             painter.end()
 
 
@@ -404,6 +416,29 @@ class PictureNavigationWidget(QWidget):
         hint.setWordWrap(True)
         hint.setForegroundRole(self.palette().ColorRole.PlaceholderText)
         self.content_layout.addWidget(hint)
+        self.summary_toggle = QToolButton()
+        self.summary_toggle.setText('Summary')
+        self.summary_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.summary_toggle.setCheckable(True)
+        self.summary_toggle.setChecked(True)
+        self.summary_toggle.setArrowType(Qt.ArrowType.DownArrow)
+        self.content_layout.addWidget(self.summary_toggle)
+        self.image_summary = QLabel('Select a picture to inspect its capture metadata.')
+        self.image_summary.setWordWrap(True)
+        self.image_summary.setMinimumWidth(0)
+        self.image_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.image_summary.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.image_summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.summary_scroll = QScrollArea()
+        self.summary_scroll.setWidgetResizable(True)
+        self.summary_scroll.setWidget(self.image_summary)
+        self.summary_scroll.setMaximumHeight(240)
+        self.summary_scroll.setMinimumHeight(180)
+        self.summary_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.summary_scroll.setStyleSheet(graphics_view_stylesheet().replace('QGraphicsView', 'QScrollArea'))
+        self.content_layout.addWidget(self.summary_scroll)
+        self.summary_toggle.toggled.connect(self._toggle_image_summary)
+        self.view.selectionModel().currentChanged.connect(lambda current, _: self._show_image_summary(current.row()))
         self._update_summary()
 
     def sizeHint(self):
@@ -412,10 +447,12 @@ class PictureNavigationWidget(QWidget):
     def set_images(self, images, names=None, export_enabled=True):
         self.export_enabled = bool(export_enabled)
         self.model.set_images(images, names)
+        self._show_image_summary(-1)
         self._update_summary()
 
     def set_active(self, row):
         self.model.set_active(row)
+        self._show_image_summary(row)
         if not 0 <= row < self.model.rowCount():
             return
         index = self.model.index(row)
@@ -426,6 +463,19 @@ class PictureNavigationWidget(QWidget):
         selection.setCurrentIndex(index, command)
         self.view.scrollTo(index, QAbstractItemView.ScrollHint.EnsureVisible)
         self.view.schedule_thumbnails()
+
+    def _toggle_image_summary(self, visible):
+        self.summary_scroll.setVisible(visible)
+        self.summary_toggle.setArrowType(Qt.ArrowType.DownArrow if visible else Qt.ArrowType.RightArrow)
+
+    def _show_image_summary(self, row):
+        import html
+        if not 0 <= row < self.model.rowCount():
+            self.image_summary.setText('Select a picture to inspect its capture metadata.')
+            return
+        self.image_summary.setText('<br>'.join(
+            f'<b>{html.escape(key)}:</b> {html.escape(str(value))}'
+            for key, value in image_summary_rows(self.model.images[row])))
 
     def selected_rows(self):
         return sorted(index.row() for index in self.view.selectionModel().selectedRows())
