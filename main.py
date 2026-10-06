@@ -10,7 +10,6 @@ TODO:
 - Allow the user to define a custom folder - OK
 - Allow to import only thermal pictures - OK
 - Implement 'context' dialog --> Drone info + location
-- Implement save/load project folder
 
 """
 
@@ -55,6 +54,8 @@ from utils.annotations import measurement_items
 from tools.import_catalog import compact_image_metadata
 from tools.processing_cache import cache_for_image
 from utils.background import LatestJobRunner
+from project_ui import ProjectController
+from tools.project_store import ensure_annotation_items
 
 
 _TIMING_ENABLED = str(os.environ.get("THERMOGRAM_TIMING", "")).strip().lower() in {"1", "true", "yes", "on"}
@@ -263,6 +264,7 @@ class DroneIrWindow(QMainWindow):
 
         if hasattr(self, "actionFlight_map"):
             self.actionFlight_map.setEnabled(False)
+        self.project = ProjectController(self)
 
     # BASIC SETUP _________________________________________________________________
     def _setup_combo_boxes(self) -> None:
@@ -824,7 +826,7 @@ class DroneIrWindow(QMainWindow):
             self.actionLoad_folder.triggered.connect(self.load_folder_phase1)
             if hasattr(self, "actionLoad_orthomosaic"):
                 self.actionLoad_orthomosaic.triggered.connect(self.load_orthomosaic_phase1)
-            self.actionReset_all.triggered.connect(self.full_reset)
+            self.actionReset_all.triggered.connect(lambda: self.project.reset_requested())
             self.actionToggle_stylesheet.triggered.connect(self.toggle_stylesheet)
             self.actionOptions.triggered.connect(self.open_options)
             self.actionGlobal_refl_adjust.triggered.connect(self.global_adjust_refl_temp)
@@ -1692,6 +1694,8 @@ class DroneIrWindow(QMainWindow):
         self.retrace_items()
 
     def retrace_items(self):
+        if self.work_image is not None:
+            ensure_annotation_items(self.work_image, self.temp_unit)
         selected = self.viewer.selected_annotation
         self.viewer.clean_scene()
         self._refresh_navigation_annotations()
@@ -2289,19 +2293,6 @@ class DroneIrWindow(QMainWindow):
 
     def load_orthomosaic_phase1(self):
         """Load one RGB ortho + one thermal ortho and create ortho-mode project."""
-        if self.images:
-            qm = QMessageBox
-            reply = qm.question(
-                self,
-                "",
-                "Are you sure? It will create a new project",
-                qm.StandardButton.Yes | qm.StandardButton.No,
-            )
-            if reply == qm.StandardButton.Yes:
-                self.full_reset()
-            else:
-                return
-
         folder = str(QFileDialog.getExistingDirectory(self, "Select orthomosaic directory"))
         if not folder:
             return
@@ -2387,33 +2378,39 @@ class DroneIrWindow(QMainWindow):
         valid_mask = np.ascontiguousarray(valid_mask[y0:y1, x0:x1], dtype=np.uint8)
         rgb_h, rgb_w = temp_matrix.shape[:2]
 
+        if not self.project.confirm_discard():
+            return
         # Build project folders for consistent outputs/caches.
-        self.main_folder = folder
-        self.app_folder = get_next_available_folder(self.main_folder)
-        self.json_file = os.path.join(self.app_folder, 'data.json')
-        self.original_th_img_folder = os.path.join(self.app_folder, ORIGIN_TH_FOLDER)
-        self.rgb_crop_img_folder = os.path.join(self.app_folder, RGB_CROPPED_FOLDER)
-        self.custom_images_folder = os.path.join(self.app_folder, CUSTOM_IMAGES_FOLDER)
-        self.preview_folder = os.path.join(self.app_folder, 'preview')
+        app_folder = get_next_available_folder(folder)
+        json_file = os.path.join(app_folder, 'data.json')
+        original_folder = os.path.join(app_folder, ORIGIN_TH_FOLDER)
+        crop_folder = os.path.join(app_folder, RGB_CROPPED_FOLDER)
+        custom_folder = os.path.join(app_folder, CUSTOM_IMAGES_FOLDER)
+        preview_folder = os.path.join(app_folder, 'preview')
         for p in (
-            self.app_folder,
-            self.original_th_img_folder,
-            self.rgb_crop_img_folder,
-            self.custom_images_folder,
-            self.preview_folder,
+            app_folder, original_folder, crop_folder, custom_folder, preview_folder,
         ):
-            os.makedirs(p, exist_ok=True)
+            try:
+                os.makedirs(p, exist_ok=True)
+            except OSError as exc:
+                QMessageBox.warning(self, 'Cannot prepare orthomosaic', str(exc))
+                return
 
         # Persist cropped orthos for lighter downstream I/O.
-        rgb_path_cropped = os.path.join(self.app_folder, "ortho_rgb_cropped.png")
-        thermal_path_cropped = os.path.join(self.app_folder, "ortho_thermal_cropped.tif")
-        cv2.imwrite(rgb_path_cropped, cv_rgb)
-        thermal_saved = cv2.imwrite(thermal_path_cropped, temp_matrix.astype(np.float32))
+        rgb_path_cropped = os.path.join(app_folder, "ortho_rgb_cropped.png")
+        thermal_path_cropped = os.path.join(app_folder, "ortho_thermal_cropped.tif")
+        try:
+            if not cv2.imwrite(rgb_path_cropped, cv_rgb):
+                raise OSError('Could not write the orthomosaic RGB work image')
+            thermal_saved = cv2.imwrite(thermal_path_cropped, temp_matrix.astype(np.float32))
+        except (OSError, cv2.error) as exc:
+            QMessageBox.warning(self, 'Cannot prepare orthomosaic', str(exc))
+            return
         rgb_path = rgb_path_cropped
         if thermal_saved:
             thermal_path = thermal_path_cropped
 
-        self.write_json({
+        metadata = {
             "Project type": "orthomosaic",
             "rgb_path": rgb_path,
             "thermal_path": thermal_path,
@@ -2424,7 +2421,13 @@ class DroneIrWindow(QMainWindow):
             "thermal_type": opts["thermal_type"],
             "white_hot_tmin": opts["white_hot_tmin"],
             "white_hot_tmax": opts["white_hot_tmax"],
-        })
+        }
+        try:
+            with open(json_file, 'w', encoding='utf-8') as stream:
+                json.dump(metadata, stream, indent=2)
+        except OSError as exc:
+            QMessageBox.warning(self, 'Cannot prepare orthomosaic', str(exc))
+            return
 
         image = tt.OrthoProcessedIm(
             thermal_path,
@@ -2434,6 +2437,10 @@ class DroneIrWindow(QMainWindow):
             valid_mask=valid_mask,
         )
 
+        self.full_reset()
+        self.main_folder, self.app_folder, self.json_file = folder, app_folder, json_file
+        self.original_th_img_folder, self.rgb_crop_img_folder = original_folder, crop_folder
+        self.custom_images_folder, self.preview_folder = custom_folder, preview_folder
         self.is_ortho_mode = True
         self.ortho_georeferenced = bool(opts["georeferenced"])
         self.ortho_aligned_same_resolution = bool(opts["aligned_same_resolution"])
@@ -2466,6 +2473,7 @@ class DroneIrWindow(QMainWindow):
         self.load_folder_phase2(skip_update_list=True)
         self.update_img_preview(refresh_dual=True)
         self.update_progress(nb=100, text="Status: Orthomosaic loaded")
+        self.project.new_session()
 
     def load_folder_phase1(self):
         """Review a metadata catalog before changing the current project."""
@@ -2493,9 +2501,7 @@ class DroneIrWindow(QMainWindow):
             break
         if not captures:
             return
-        if self.images and QMessageBox.question(
-                self, 'New project', 'Import the selection as a new project? The current project will be closed.',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+        if not self.project.confirm_discard():
             return
         app_folder = get_next_available_folder(folder)
         crop_folder = os.path.join(app_folder, RGB_CROPPED_FOLDER)
@@ -2567,6 +2573,7 @@ class DroneIrWindow(QMainWindow):
         self.list_rgb_paths = dictionary['rgb_paths']
         self.list_z_paths = dictionary['zoom_paths']
         self.load_folder_phase2()
+        self.project.new_session()
 
     def _sync_current_image_capabilities(self):
         """RGB tools and calibration aliases follow the image, not the folder."""
@@ -3237,6 +3244,8 @@ class DroneIrWindow(QMainWindow):
         # Reset status bar
         self.update_progress(nb=100, text="Status: Choose image folder")
         self.skip_update = previous_skip_state
+        if hasattr(self, 'project'):
+            self.project.reset()
 
     # IMAGE ALIGNMENT __________________________________________________________
     def image_matching(self):
@@ -3373,11 +3382,13 @@ class DroneIrWindow(QMainWindow):
             QPixmap.fromImage(image), thermal, preserve_navigation=True
         )
         self.statusbar.showMessage("Ready", 1500)
+        self.project.dual_ready()
 
     def _dual_rgb_preview_failed(self, request, message):
         if request[0] == self._dual_rgb_request_id and self.work_image is request[1]:
             warning(f"Could not prepare full RGB view: {message}")
             self.statusbar.showMessage(f"Full RGB view unavailable: {message}", 5000)
+            self.project.preview_failed()
 
     def _finish_dual_rgb_preview(self):
         self._dual_rgb_worker = None
@@ -3868,6 +3879,7 @@ class DroneIrWindow(QMainWindow):
             return
         self._set_processing_busy(False)
         self.statusbar.showMessage(f'Could not render thermal preview: {exc}', 8000)
+        self.project.preview_failed()
 
     def _accept_thermal_preview(self, image, pixels, key, refresh_dual):
         if self.work_image is not image:
@@ -3896,6 +3908,7 @@ class DroneIrWindow(QMainWindow):
             self.viewer.toggleLegendVisibility()
         image.update_temperature_histogram(self.hist_canvas, temp_unit=self.temp_unit)
         self.statusbar.showMessage('Ready', 1000)
+        self.project.view_ready()
         # Warm only the next raw raster. No full RGB decoding or file generation
         # during import/prefetch, and never an unbounded queue for large folders.
         if not self.is_ortho_mode and self.active_image + 1 < len(self.images):
@@ -3961,6 +3974,7 @@ class DroneIrWindow(QMainWindow):
                 self.viewer.set_thermal_data([])
                 self._set_processing_busy(False)
                 self.statusbar.showMessage('Ready', 1000)
+                self.project.view_ready()
             if synchronous:
                 ready(prepare())
             else:
@@ -3976,7 +3990,7 @@ class DroneIrWindow(QMainWindow):
             self.viewer.clean_scene()
             if self.checkBox_legend.isChecked():
                 params_list = getattr(self.work_image, "custom_image_legend_params", [])
-                if 0 <= custom_idx < len(params_list):
+                if 0 <= custom_idx < len(params_list) and isinstance(params_list[custom_idx], dict):
                     self.viewer.setupFusionLegendLabel(params_list[custom_idx])
                 else:
                     self.viewer.setupLegendLabel(self.work_image, legend_type='compact')
@@ -3987,6 +4001,7 @@ class DroneIrWindow(QMainWindow):
             self.retrace_items()
 
             self.toggle_thermal_actions(enable=False)
+            self.project.view_ready()
 
         else:  # IR picture
             self.toggle_thermal_actions(enable=True)
@@ -4032,6 +4047,9 @@ class DroneIrWindow(QMainWindow):
 
     # GENERAL GUI METHODS __________________________________________________________________________
     def closeEvent(self, event):
+        if self.project.busy or not self.project.settle() or not self.project.confirm_discard():
+            event.ignore()
+            return
         for runner in (self._navigation_jobs, self._preview_jobs, self._prefetch_jobs):
             runner.invalidate()
         for runner in getattr(self, '_area_jobs', set()):
@@ -4041,6 +4059,8 @@ class DroneIrWindow(QMainWindow):
         for cache in {getattr(image, 'processing_cache', None) for image in self.images}:
             if cache is not None:
                 cache.close()
+        self.project.timer.stop()
+        self.project.reset()
         super().closeEvent(event)
 
     def show_radio_dock(self):

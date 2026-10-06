@@ -45,7 +45,7 @@ The app offers the following key features:
     - Manual and point-to-point RGB/infrared alignment with residual-error feedback
     - Optional calibration-based RGB lens correction during folder import
 - Measurement and Analysis
-    - Spot, line, polyline and rectangle measurements
+    - Spot, line, polyline, rectangle and polygon measurements
     - Project-wide Analytics table with column filters, histogram comparisons and CSV export
     - Advanced maxima detection (local maxima and minima)
     - Grounded-DINO for object detection
@@ -56,6 +56,31 @@ The app offers the following key features:
     - Upscaling for thermal images
 - ...
 
+
+### Save and reopen projects
+
+Use **File → Save Project** (`Ctrl+S`), **Save Project As…** (`Ctrl+Shift+S`),
+or **Load Project…** (`Ctrl+O`). **File → Recent Projects** keeps the ten most
+recently saved/opened projects between application launches.
+
+A `.tgp` file is a single versioned ZIP archive containing a readable JSON
+manifest, exact measurement arrays, camera calibration snapshots, custom overlays
+and orthomosaic work data. It restores all annotation types and visibility,
+per-picture radiometric/palette/alignment settings, notes and report inclusion,
+the selected picture and annotation, temperature unit, legends/edge options,
+thumbnail selection and window/dock/viewer positions. Saves are atomic, and
+cancelled or failed operations do not overwrite a saved project. Closing,
+resetting or replacing an unsaved session offers Save / Discard / Cancel.
+
+Original DJI photos are **referenced, not embedded**: keep them with the project.
+Relative references allow moving a project and its source folders together.
+If individual folders have moved, the loader offers **Locate folder…** or
+per-file browsing; duplicate filenames require an explicit selection.
+Derived RGB crops and thermal previews are regenerated lazily rather than
+storing processing caches. On reopening, exported/work images use a persistent
+`Thermogram_<project name>_outputs` folder beside the project, separate from the
+disposable cache. Finish drawing an annotation before saving; in-progress
+gestures and open tool dialogs are not part of the saved session.
 
 ### Picture navigation
 

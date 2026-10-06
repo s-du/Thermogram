@@ -580,6 +580,11 @@ class ImportUiTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        # Import tests discard their synthetic sessions during fixture cleanup;
+        # save/discard/cancel behaviour is covered in test_projects.py.
+        project_guard = patch('project_ui.ProjectController.confirm_discard', return_value=True)
+        project_guard.start()
+        self.addCleanup(project_guard.stop)
         self.captures = [capture('a/DJI_0001_T.JPG', capture_time='2026-10-01T12:34:56'),
                          capture('a/DJI_0002_T.JPG', model='M5T', rgb=False,
                                  capture_time='2026-10-02T12:34:56'),

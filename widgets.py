@@ -2029,15 +2029,21 @@ class PhotoViewer(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.NoDrag if drawing else QGraphicsView.DragMode.ScrollHandDrag)
 
     def showEvent(self, event):
-        self.fitInView()
+        if self._zoom == 0:
+            self.fitInView()
         super(PhotoViewer, self).showEvent(event)
 
     def fitInView(self, scale=True):
         rect = QRectF(self._photo.pixmap().rect())
-        if not rect.isNull():
+        # A restored dock layout can briefly leave a hidden viewport at zero
+        # size. Never install a singular transform; show/resize will fit later.
+        if not rect.isNull() and self.viewport().width() > 1 and self.viewport().height() > 1:
             self.setSceneRect(rect)
             if self.has_photo():
                 unity = self.transform().mapRect(QRectF(0, 0, 1, 1))
+                if unity.width() <= 0 or unity.height() <= 0:
+                    self.resetTransform()
+                    unity = self.transform().mapRect(QRectF(0, 0, 1, 1))
                 self.scale(1 / unity.width(), 1 / unity.height())
                 viewrect = self.viewport().rect()
                 scenerect = self.transform().mapRect(rect)
