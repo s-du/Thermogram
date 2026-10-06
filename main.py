@@ -53,6 +53,8 @@ from utils.ui import annotation_export_layout, apply_application_font
 from utils.picture_navigation import PictureNavigationWidget
 from utils.annotations import measurement_items
 from tools.import_catalog import compact_image_metadata
+from tools.processing_cache import cache_for_image
+from utils.background import LatestJobRunner
 
 
 _TIMING_ENABLED = str(os.environ.get("THERMOGRAM_TIMING", "")).strip().lower() in {"1", "true", "yes", "on"}
@@ -140,6 +142,10 @@ def add_icon(img_source, pushButton_object):
 def analysis_tool_status(label):
     """Close an active drawing tool and restore idle instructions after a dialog."""
     def decorate(function):
+        # QAction.triggered emits a checked boolean. A variadic wrapper hides
+        # the tool's no-argument signature from Qt, so explicitly declare the
+        # slot payload; direct Python calls still keep their original arguments.
+        @pyqtSlot()
         @wraps(function)
         def run(window, *args, **kwargs):
             window.hand_pan()
@@ -675,6 +681,26 @@ class DroneIrWindow(QMainWindow):
         tracking state, image properties, and user settings.
         """
         try:
+            if not hasattr(self, '_navigation_jobs'):
+                self._navigation_jobs = LatestJobRunner(self)
+                self._preview_jobs = LatestJobRunner(self)
+                self._prefetch_jobs = LatestJobRunner(self)
+                self._area_pool = QThreadPool(self)
+                self._area_pool.setMaxThreadCount(2)
+            for runner in (self._navigation_jobs, self._preview_jobs, self._prefetch_jobs):
+                runner.invalidate()
+            for runner in getattr(self, '_area_jobs', set()):
+                runner.invalidate()
+            self._dual_rgb_request_id = getattr(self, '_dual_rgb_request_id', 0) + 1
+            self._dual_rgb_pending = None
+            for cache in {getattr(image, 'processing_cache', None) for image in getattr(self, 'images', [])}:
+                if cache is not None:
+                    cache.close()
+            self._preview_buffer = None
+            self._preview_buffer_key = None
+            self._navigation_target = None
+            self.dest_path_post = ''
+            self._set_processing_busy(False) if hasattr(self, 'viewer') else None
             # Set bool variables
             self.has_rgb = True  # does the dataset have RGB image
             self.rgb_shown = False
@@ -1353,84 +1379,109 @@ class DroneIrWindow(QMainWindow):
         return sx, sy
 
     def add_rect_meas(self, rect_item):
-        """
-        Add a region of interest coming from the rectangle tool
-        :param rect_item: a rectangle item from the viewer
-        """
-        # create annotation (object)
-        new_rect_annot = tt.RectMeas(rect_item)
-
-        # get image data
-        if self.has_rgb:
-            rgb_path = self._get_current_rgb_path_for_measurements()
-            if not rgb_path:
-                new_rect_annot.has_rgb = False
-            else:
-                new_rect_annot.has_rgb = True
-        else:
-            rgb_path = ''
-            new_rect_annot.has_rgb = False
-
-        ir_path = self.dest_path_post
-        coords = new_rect_annot.get_coord_from_item(rect_item)
-        roi_ir, roi_rgb = new_rect_annot.compute_data(coords, self.work_image.raw_data_undis, rgb_path, ir_path)
-        if roi_ir is None or roi_ir.size == 0 or new_rect_annot.data_roi is None or new_rect_annot.data_roi.size == 0:
-            QMessageBox.warning(
-                self,
-                "Invalid Rectangle",
-                "The selected rectangle is outside the thermal image bounds or too small."
-            )
+        """Store exact thermal measurements immediately; prepare native RGB asynchronously."""
+        annotation = tt.RectMeas(rect_item)
+        pixels = self._preview_buffer
+        if pixels is None:
+            pixels = tt.cv_read_all_path(self.dest_path_post)
+        annotation.has_rgb = False
+        coords = annotation.get_coord_from_item(rect_item)
+        roi_ir, _ = annotation.compute_data(coords, self.work_image.raw_data_undis, '', pixels)
+        if roi_ir is None or not roi_ir.size or not np.asarray(annotation.data_roi).size:
+            QMessageBox.warning(self, 'Invalid Rectangle', 'The selected rectangle is outside the thermal image bounds or too small.')
             self.hand_pan()
             return
-
-        roi_ir_path = os.path.join(self.preview_folder, 'roi_ir.JPG')
-        tt.cv_write_all_path(roi_ir, roi_ir_path)
-
-        if self.has_rgb:
-            roi_rgb_path = os.path.join(self.preview_folder, 'roi_rgb.JPG')
-            if roi_rgb is not None and roi_rgb.size > 0:
-                tt.cv_write_all_path(roi_rgb, roi_rgb_path)
-            else:
-                roi_rgb_path = ''
-        else:
-            roi_rgb_path = ''
-
-        # add interesting data to viewer
-        new_rect_annot.compute_highlights(temp_unit=self.temp_unit)
-        new_rect_annot.create_items(temp_unit=self.temp_unit)
-        for item in new_rect_annot.ellipse_items:
+        annotation.has_rgb = self.has_rgb
+        annotation.compute_highlights(temp_unit=self.temp_unit)
+        annotation.create_items(temp_unit=self.temp_unit)
+        for item in annotation.ellipse_items + annotation.text_items:
             self.viewer.add_item_from_annot(item)
-        for item in new_rect_annot.text_items:
-            self.viewer.add_item_from_annot(item)
-
-        # create description name
         self.work_image.nb_meas_rect += 1
-        desc = 'rect_measure_' + str(self.work_image.nb_meas_rect)
-        new_rect_annot.name = desc
-
-        # add annotation to the image annotation list
-        self.work_image.meas_rect_list.append(new_rect_annot)
+        annotation.name = 'rect_measure_' + str(self.work_image.nb_meas_rect)
+        self.work_image.meas_rect_list.append(annotation)
         self._refresh_navigation_annotations()
-
-        rect_cat = self.model.findItems(RECT_MEAS_NAME)
-        self._append_measurement_to_tree(rect_cat[0], new_rect_annot)
+        category = self.model.findItems(RECT_MEAS_NAME)[0]
+        self._append_measurement_to_tree(category, annotation)
         self.treeView.expandAll()
-
-        # bring data 3d figure
-        if self.has_rgb:
-            dialog = dia.Meas3dDialog(new_rect_annot, temp_unit=self.temp_unit)
-            dialog.dual_view.load_images_from_path(roi_rgb_path, roi_ir_path, rgb_mode="full")
-        else:
-            dialog = dia.Meas3dDialog_simple(new_rect_annot, temp_unit=self.temp_unit)
-
-        dialog.surface_from_image_matplot(self.work_image.colormap, self.work_image.n_colors,
-                                          self.work_image.user_lim_col_low,
-                                          self.work_image.user_lim_col_high)
-        if dialog.exec():
-            pass
-
-        # switch back to hand tool
+        self._show_rectangle_measurement(annotation, roi_ir, pixels.shape[:2])
         self.hand_pan()
+
+    def _show_rectangle_measurement(self, annotation, roi_ir=None, ir_shape=None):
+        image = self.work_image
+        pixels = self._preview_buffer
+        if pixels is None:
+            pixels = tt.cv_read_all_path(self.dest_path_post)
+        if pixels is None:
+            return
+        coords = annotation.get_coord_from_item(annotation.main_item)
+        if roi_ir is None:
+            had_rgb = annotation.has_rgb
+            saved_roi = annotation.roi_rgb
+            annotation.has_rgb = False
+            roi_ir, _ = annotation.compute_data(coords, image.raw_data_undis, '', pixels)
+            annotation.has_rgb = had_rgb
+            annotation.roi_rgb = saved_roi
+        if roi_ir is None or not roi_ir.size:
+            return
+        ir_shape = ir_shape or pixels.shape[:2]
+        dialog = (dia.Meas3dDialog(annotation, temp_unit=self.temp_unit) if self.has_rgb else
+                  dia.Meas3dDialog_simple(annotation, temp_unit=self.temp_unit))
+        if self.has_rgb:
+            key = tt.rgb_cache_key(image)
+            key = (key, tuple((point.x(), point.y()) for point in coords), tuple(ir_shape))
+            thermal = wid.DualViewer._load_display_pixmap(roi_ir)
+            status = QLabel('Preparing native-resolution RGB area…', dialog)
+            dialog.verticalLayout.addWidget(status)
+            blank = QPixmap(thermal.size())
+            blank.fill(self.palette().window().color())
+            dialog.dual_view.load_images_from_pixmaps(blank, thermal)
+            def apply_roi(rgb):
+                if image not in self.images or annotation not in image.meas_rect_list:
+                    return
+                annotation.roi_rgb = rgb
+                annotation._rgb_roi_key = key
+                from PyQt6 import sip
+                if not sip.isdeleted(dialog):
+                    dialog.dual_view.load_images_from_pixmaps(
+                        wid.DualViewer._load_display_pixmap(rgb, max_dim=None), thermal)
+                    status.setText('Native-resolution RGB area')
+            cached = annotation.roi_rgb if getattr(annotation, '_rgb_roi_key', None) == key else None
+            if cached is not None:
+                apply_roi(cached)
+            else:
+                snapshot = copy.copy(image)
+                points = [(point.x(), point.y()) for point in coords]
+                def prepare_roi():
+                    rgb = tt.full_rgb_crop(snapshot)
+                    height, width = rgb.shape[:2]
+                    first, last = [QPointF(x * width / ir_shape[1], y * height / ir_shape[0]) for x, y in points]
+                    x1, y1, x2, y2 = tt.RectMeas._normalized_clipped_rect(first, last, width, height)
+                    return rgb[y1:y2, x1:x2].copy()
+                runner = LatestJobRunner(self, pool=self._area_pool)
+                # Keep the small worker alive until its result is committed,
+                # even if the user closes the dialog before RGB finishes.
+                if not hasattr(self, '_area_jobs'):
+                    self._area_jobs = set()
+                self._area_jobs.add(runner)
+                runner.idle.connect(lambda: self._area_jobs.discard(runner))
+                runner.idle.connect(runner.deleteLater)
+                def finished(rgb):
+                    try:
+                        apply_roi(rgb)
+                    finally:
+                        self._area_jobs.discard(runner)
+                        runner.deleteLater()
+                def failed(exc):
+                    from PyQt6 import sip
+                    if not sip.isdeleted(dialog):
+                        status.setText(f'RGB area unavailable: {exc}')
+                    self._area_jobs.discard(runner)
+                    runner.deleteLater()
+                runner.submit(prepare_roi, finished, failed)
+        dialog.surface_from_image_matplot(image.colormap, image.n_colors,
+                                          image.user_lim_col_low, image.user_lim_col_high)
+        dialog.exec()
+        dialog.deleteLater()
 
     def add_line_meas(self, line_item):
         # create annotation (object)
@@ -1490,7 +1541,7 @@ class DroneIrWindow(QMainWindow):
 
     def _show_polyline_measurement(self, annotation):
         from polyline_dialog import PolylineMeasurementDialog
-        dialog = PolylineMeasurementDialog(annotation, self.dest_path_post,
+        dialog = PolylineMeasurementDialog(annotation, self._ensure_current_preview_file(),
                                             self.work_image.raw_data_undis.shape,
                                             temp_unit=self.temp_unit, parent=self)
         dialog.exec()
@@ -1718,6 +1769,7 @@ class DroneIrWindow(QMainWindow):
             polyline.compute_data(raw_data)
             polyline.compute_highlights()
             polyline.create_items(temp_unit=self.temp_unit)
+        self.work_image._measurement_data_dirty = False
 
     def change_meas_color(self):
         self.viewer.change_meas_color()
@@ -1781,51 +1833,10 @@ class DroneIrWindow(QMainWindow):
                     if dialog.exec():
                         pass
         if 'rect' in lookup_text:
-            for i, annot in enumerate(self.images[self.active_image].meas_rect_list):
-                if annot.name == lookup_text:
-                    interest = self.images[self.active_image].meas_rect_list[i]
-
-                    # bring data 3d figure
-                    if self.has_rgb:
-                        rgb_path = self._get_current_rgb_path_for_measurements()
-                        interest.has_rgb = bool(rgb_path)
-                    else:
-                        rgb_path = ''
-                        interest.has_rgb = False
-
-                    ir_path = self.dest_path_post
-                    coords = interest.get_coord_from_item(interest.main_item)
-                    roi_ir, roi_rgb = interest.compute_data(coords, self.work_image.raw_data_undis, rgb_path,
-                                                            ir_path)
-                    if roi_ir is None or roi_ir.size == 0 or interest.data_roi is None or interest.data_roi.size == 0:
-                        QMessageBox.warning(
-                            self,
-                            "Invalid Rectangle",
-                            "This rectangle is outside the thermal image bounds or too small."
-                        )
-                        return
-                    roi_ir_path = os.path.join(self.preview_folder, 'roi_ir.JPG')
-                    tt.cv_write_all_path(roi_ir, roi_ir_path)
-
-                    if self.has_rgb:
-                        roi_rgb_path = os.path.join(self.preview_folder, 'roi_rgb.JPG')
-                        if roi_rgb is not None and roi_rgb.size > 0:
-                            tt.cv_write_all_path(roi_rgb, roi_rgb_path)
-                        else:
-                            roi_rgb_path = ''
-
-                        dialog = dia.Meas3dDialog(interest, temp_unit=self.temp_unit)
-                        if roi_rgb_path:
-                            dialog.dual_view.load_images_from_path(roi_rgb_path, roi_ir_path, rgb_mode="full")
-
-                    else:
-                        dialog = dia.Meas3dDialog_simple(interest, temp_unit=self.temp_unit)
-
-                    dialog.surface_from_image_matplot(self.work_image.colormap, self.work_image.n_colors,
-                                                      self.work_image.user_lim_col_low,
-                                                      self.work_image.user_lim_col_high)
-                    if dialog.exec():
-                        pass
+            for annotation in self.work_image.meas_rect_list:
+                if annotation.name == lookup_text:
+                    self._show_rectangle_measurement(annotation)
+                    return
 
         if 'spot' in lookup_text:
             for i, annot in enumerate(self.images[self.active_image].meas_point_list):
@@ -1943,7 +1954,7 @@ class DroneIrWindow(QMainWindow):
                     # Switch to this image
                     self.active_image = idx
                     self.work_image = self.images[idx]
-                    self.update_img_preview(refresh_dual=True)
+                    self.update_img_preview(refresh_dual=True, synchronous=True)
                     
                     # Save the current view with annotations
                     annotated_filename = f"annotated_image_{idx}.png"
@@ -3202,11 +3213,11 @@ class DroneIrWindow(QMainWindow):
         if self.skip_update or self.work_image is None or not self.has_rgb:
             return
         try:
-            ir_preview_path = getattr(self, "dest_path_post", "")
-            if ir_preview_path and os.path.exists(ir_preview_path):
+            ir_preview_path = self._preview_buffer
+            if ir_preview_path is not None:
                 self._load_dual_preview(ir_preview_path, preserve_navigation=True)
             else:
-                self.update_img_preview(refresh_dual=True)
+                self.update_img_preview(refresh_dual=True, synchronous=True)
         except Exception as exc:
             warning(f"Could not update Dual View RGB display: {exc}")
 
@@ -3215,13 +3226,13 @@ class DroneIrWindow(QMainWindow):
             self.comboBox_dual_rgb_resolution.currentIndex()
         ]
 
-    def _load_dual_preview(self, ir_path, preserve_navigation=False):
+    def _load_dual_preview(self, ir_path, preserve_navigation=False, rgb_mode=None):
         """Show a lightweight crop immediately, and upgrade on a background worker."""
         request_id = getattr(self, "_dual_rgb_request_id", 0) + 1
         self._dual_rgb_request_id = request_id
         self._dual_rgb_pending = None
-        preview = getattr(self.work_image, 'rgb_preview_path', '') or self.work_image.rgb_path
-        needs_preview = bool(getattr(self.work_image, 'rgb_path_original', '') and not os.path.isfile(preview))
+        preview = cache_for_image(self.work_image).get(tt.rgb_cache_key(self.work_image, preview=True))
+        needs_preview = preview is None
         if needs_preview:
             placeholder = QPixmap(640, 512)
             placeholder.fill(self.palette().window().color())
@@ -3232,8 +3243,10 @@ class DroneIrWindow(QMainWindow):
             self.dual_viewer.load_images_from_pixmaps(
                 placeholder, wid.DualViewer._load_display_pixmap(ir_path), preserve_navigation=preserve_navigation)
         else:
-            self.dual_viewer.load_images_from_path(preview, ir_path, preserve_navigation=preserve_navigation)
-        mode = self._dual_rgb_display_mode()
+            self.dual_viewer.load_images_from_pixmaps(
+                wid.DualViewer._load_display_pixmap(preview), wid.DualViewer._load_display_pixmap(ir_path),
+                preserve_navigation=preserve_navigation)
+        mode = rgb_mode or self._dual_rgb_display_mode()
         if mode == "color" and not needs_preview:
             return
         # Snapshot alignment values: editing alignment while a worker runs must
@@ -3285,8 +3298,11 @@ class DroneIrWindow(QMainWindow):
         self.work_image.nb_custom_imgs += 1
         _, img_name = os.path.split(self.work_image.path)
         
-        dest_path_temp = self.dest_path_post[:-4] + img_name[:-4] + f'_custom{self.work_image.nb_custom_imgs}.PNG'
-        dialog = dia.ImageFusionDialog(self.work_image, self.dest_path_post, dest_path_temp)
+        os.makedirs(self.custom_images_folder, exist_ok=True)
+        capture_id = hashlib.sha256(os.path.abspath(self.work_image.path).encode()).hexdigest()[:10]
+        dest_path_temp = os.path.join(self.custom_images_folder,
+                                     img_name[:-4] + f'_{capture_id}_custom{self.work_image.nb_custom_imgs}.PNG')
+        dialog = dia.ImageFusionDialog(self.work_image, self._ensure_current_preview_file(), dest_path_temp)
         if dialog.exec():
             qm = QMessageBox
             reply = qm.question(self, '', "Do you want to save the picture on the hard drive?",
@@ -3423,7 +3439,7 @@ class DroneIrWindow(QMainWindow):
 
     @analysis_tool_status('Minima/maxima detection')
     def find_maxima(self):
-        dialog = dia.HotSpotDialog(self.dest_path_post, self.work_image.raw_data_undis)
+        dialog = dia.HotSpotDialog(self._ensure_current_preview_file(), self.work_image.raw_data_undis)
         dialog.spot_exported.connect(self.receive_spot_measurements)
         dialog.exec()
 
@@ -3535,7 +3551,7 @@ class DroneIrWindow(QMainWindow):
             self.lineEdit_emissivity.setText(str(round(self.thermal_param['emissivity'], 2)))
             self.lineEdit_distance.setText(str(round(self.thermal_param['distance'], 2)))
             self.lineEdit_refl_temp.setText(str(round(self.thermal_param['reflection'], 2)))
-        elif radio_updated:
+        if radio_updated or getattr(self.work_image, '_measurement_data_dirty', False):
             self.refresh_measurements_from_raw_data()
 
         if not self.checkBox_keep_temp.isChecked():
@@ -3595,180 +3611,216 @@ class DroneIrWindow(QMainWindow):
         self.retrace_items()
         self.skip_update = False
 
-    def update_img_to_preview(self, direction):
-        """
-        Iterate through images when user change the image
-        """
-
-        if not self.images:
-            self.active_image = 0
-            self.work_image = None
-            return
-
-        self.hand_pan()
-        previous_active, previous_image = self.active_image, self.work_image
-        max_idx = len(self.images) - 1
-
-        if direction == 'minus':
-            self.active_image = max(0, self.active_image - 1)
-            if self.comboBox_img.currentIndex() != self.active_image:
-                with QSignalBlocker(self.comboBox_img):
-                    self.comboBox_img.setCurrentIndex(self.active_image)
-        elif direction == 'plus':
-            self.active_image = min(max_idx, self.active_image + 1)
-            if self.comboBox_img.currentIndex() != self.active_image:
-                with QSignalBlocker(self.comboBox_img):
-                    self.comboBox_img.setCurrentIndex(self.active_image)
+    def _set_processing_busy(self, busy):
+        busy = bool(busy or getattr(self, '_navigation_target', None) is not None)
+        if busy:
+            if not getattr(self, '_busy_widgets', None):
+                widgets = [self.viewer, self.treeView, self.actionSave_Image, self.actionCompose,
+                           self.actionFind_maxima, self.action3D_temperature, self.actionCreate_edge_mix,
+                           self.actionDetect_object, self.pushButton_match]
+                self._busy_widgets = [(widget, widget.isEnabled()) for widget in widgets]
+            for widget, _ in self._busy_widgets:
+                widget.setEnabled(False)
         else:
-            idx = self.comboBox_img.currentIndex()
-            if idx < 0:
-                idx = 0
-            elif idx > max_idx:
-                idx = max_idx
-            self.active_image = idx
-            if self.comboBox_img.currentIndex() != self.active_image:
-                with QSignalBlocker(self.comboBox_img):
-                    self.comboBox_img.setCurrentIndex(self.active_image)
+            for widget, enabled in getattr(self, '_busy_widgets', []):
+                widget.setEnabled(enabled)
+            self._busy_widgets = []
+            self._sync_current_image_capabilities()
 
+    def update_img_to_preview(self, direction):
+        """Prepare cold captures off-thread; only the latest selection is committed."""
+        if not self.images:
+            return
+        self.hand_pan()
+        cursor = self._navigation_target if self._navigation_target is not None else self.active_image
+        if direction == 'minus':
+            target = max(0, cursor - 1)
+        elif direction == 'plus':
+            target = min(len(self.images) - 1, cursor + 1)
+        else:
+            target = max(0, min(len(self.images) - 1, self.comboBox_img.currentIndex()))
+        with QSignalBlocker(self.comboBox_img):
+            self.comboBox_img.setCurrentIndex(target)
+        self.picture_navigation.set_active(target)
+        self.pushButton_left.setEnabled(target > 0)
+        self.pushButton_right.setEnabled(target < len(self.images) - 1)
+        self._navigation_target = target
+        self._navigation_jobs.invalidate()
+        self._preview_jobs.invalidate()
+        self._dual_rgb_request_id += 1
+        self._dual_rgb_pending = None
+        candidate = self.images[target]
+        if not hasattr(candidate, 'ensure_data_loaded'):
+            # Already-loaded legacy/orthomosaic objects need no SDK preparation.
+            self._complete_image_switch(target, candidate)
+            return
+        desired = dict(self.thermal_param if self.checkBox_keep_radiometric.isChecked()
+                       else candidate.get_thermal_param())
+        changed = desired != candidate.get_thermal_param()
+        fresh = (getattr(candidate, '_raw_key', None) is None or
+                 candidate._raw_key == candidate.raw_cache_key(desired))
+        if getattr(candidate, 'has_data', False) and not changed and fresh:
+            self._complete_image_switch(target, candidate)
+            return
+        snapshot = copy.copy(candidate)
+        self._set_processing_busy(True)
+        self.statusbar.showMessage('Loading thermal capture…')
+        def prepare():
+            if changed:
+                snapshot.update_data_from_param(desired)
+            else:
+                snapshot.ensure_data_loaded(reset_shown_values=False)
+            snapshot.exif  # parse capture metadata off-thread as well
+            return snapshot
+        def ready(loaded):
+            if target >= len(self.images) or self.images[target] is not candidate:
+                return
+            latest_params = dict(self.thermal_param if self.checkBox_keep_radiometric.isChecked()
+                                 else candidate.get_thermal_param())
+            if latest_params != loaded.get_thermal_param():
+                self.update_img_to_preview('selection')
+                return
+            for name in ('raw_data', 'raw_data_undis', 'has_data', '_raw_key', 'dim_undis_ir',
+                         'thermal_param', 'tmin', 'tmax', 'tmin_shown', 'tmax_shown', '_exif',
+                         '_measurement_data_dirty'):
+                if hasattr(loaded, name):
+                    setattr(candidate, name, getattr(loaded, name))
+            self._complete_image_switch(target, candidate)
+        self._navigation_jobs.submit(prepare, ready, self._image_switch_failed)
+
+    def _image_switch_failed(self, exc):
+        self._navigation_target = None
+        self.skip_update = False
+        self._set_processing_busy(False)
+        with QSignalBlocker(self.comboBox_img):
+            self.comboBox_img.setCurrentIndex(self.active_image)
         self.picture_navigation.set_active(self.active_image)
+        self.pushButton_left.setEnabled(self.active_image > 0)
+        self.pushButton_right.setEnabled(self.active_image < len(self.images) - 1)
+        QMessageBox.warning(self, 'Cannot load thermal capture', str(exc))
 
-        # remove all measurements and annotations and get new data
+    def _complete_image_switch(self, target, candidate):
+        previous_active, previous_image = self.active_image, self.work_image
+        self.active_image = target
         try:
             self.switch_image_data()
         except Exception as exc:
             self.active_image, self.work_image = previous_active, previous_image
-            self.skip_update = False
-            with QSignalBlocker(self.comboBox_img):
-                self.comboBox_img.setCurrentIndex(previous_active)
-            self.picture_navigation.set_active(previous_active)
-            self._sync_current_image_capabilities()
-            self.pushButton_left.setEnabled(previous_active > 0)
-            self.pushButton_right.setEnabled(previous_active < self.n_imgs - 1)
-            QMessageBox.warning(self, 'Cannot load thermal capture', str(exc))
+            self._image_switch_failed(exc)
             return
-
+        self._navigation_target = None
+        self._preview_buffer = None
+        self.dest_path_post = ''
+        if previous_image is not candidate and hasattr(previous_image, 'release_data'):
+            previous_image.release_data()
+        self._set_processing_busy(False)
         self.update_img_preview()
+        self.pushButton_left.setEnabled(target > 0)
+        self.pushButton_right.setEnabled(target < len(self.images) - 1)
 
-        # change buttons
-        if self.active_image == self.n_imgs - 1:
-            self.pushButton_right.setEnabled(False)
-        else:
-            self.pushButton_right.setEnabled(True)
+    def _ensure_current_preview_file(self):
+        """Legacy file bridge; normal viewing/measurements stay entirely in RAM."""
+        if self._preview_buffer is None:
+            if self.work_image is None:
+                return self.dest_path_post
+            params = (self.edge_method, self.edge_color, self.edge_bil, self.edge_blur,
+                      self.edge_blur_size, self.edge_opacity)
+            self.work_image.ensure_data_loaded(reset_shown_values=False)
+            if self.is_ortho_mode:
+                path = os.path.join(self.preview_folder, 'ortho_preview.PNG')
+                self._render_ortho_preview(self.work_image, path, max_dim=2048)
+                self._preview_buffer = tt.cv_read_all_path(path)
+            else:
+                self._preview_buffer = tt.thermal_preview_array(self.work_image, self.edges, params)
+            self._preview_buffer_key = tt.thermal_preview_key(self.work_image, self.edges, params)
+        self.dest_path_post = cache_for_image(self.work_image).materialize(
+            self._preview_buffer_key, self._preview_buffer)
+        return self.dest_path_post
 
-        if self.active_image == 0:
-            self.pushButton_left.setEnabled(False)
-        else:
-            self.pushButton_left.setEnabled(True)
-
-    def create_th_img_preview(self, refresh_dual=False):
+    def create_th_img_preview(self, refresh_dual=False, synchronous=False):
         if self.work_image is None:
             return
+        self.compile_user_values()
+        image = self.work_image
+        if synchronous:
+            image.ensure_data_loaded(reset_shown_values=False)
+        edge_params = (self.edge_method, self.edge_color, self.edge_bil, self.edge_blur,
+                       self.edge_blur_size, self.edge_opacity)
+        self.edge_params = list(edge_params)
+        # Orthomosaics retain their specialized, bounded display renderer.
+        if self.is_ortho_mode:
+            path = os.path.join(self.preview_folder, 'ortho_preview.PNG')
+            self._render_ortho_preview(image, path, max_dim=2048)
+            self._preview_jobs.invalidate()
+            self._accept_thermal_preview(image, tt.cv_read_all_path(path),
+                                         tt.thermal_preview_key(image, self.edges, edge_params), refresh_dual)
+            return
+        key = tt.thermal_preview_key(image, self.edges, edge_params)
+        cached = (tt.thermal_preview_array(image, self.edges, edge_params) if synchronous else
+                  cache_for_image(image).get(key))
+        self._preview_jobs.invalidate()
+        if cached is not None:
+            self._accept_thermal_preview(image, cached, key, refresh_dual)
+            return
+        snapshot = copy.copy(image)
+        edges = self.edges
+        self.statusbar.showMessage('Rendering thermal preview…')
+        self._set_processing_busy(True)
+        self._preview_jobs.submit(
+            lambda: tt.thermal_preview_array(snapshot, edges, edge_params),
+            lambda pixels: self._accept_thermal_preview(image, pixels, key, refresh_dual),
+            lambda exc: self._thermal_preview_failed(image, exc))
 
-        self.compile_user_values()  # store combobox choices in img data
-        img = self.work_image
+    def _thermal_preview_failed(self, image, exc):
+        if self.work_image is not image:
+            return
+        self._set_processing_busy(False)
+        self.statusbar.showMessage(f'Could not render thermal preview: {exc}', 8000)
 
-        # get edge detection parameters (compute before cache key so switching styles is consistent)
-        edge_params = [
-            self.edge_method,
-            self.edge_color,
-            self.edge_bil,
-            self.edge_blur,
-            self.edge_blur_size,
-            self.edge_opacity,
-        ]
-        self.edge_params = edge_params
-
-        # Cache previews per image/settings to avoid recomputing when switching back/forth
-        settings = {
-            "img_path": getattr(img, "path", ""),
-            "rgb_path": getattr(img, "rgb_path", ""),
-            "rgb_alignment": (
-                img.zoom, img.x_offset, img.y_offset, img.dim_undis_ir,
-                getattr(img, "correct_rgb_distortion", False),
-            ) if self.edges else None,
-            "tmin": getattr(img, "tmin_shown", None),
-            "tmax": getattr(img, "tmax_shown", None),
-            "colormap": getattr(img, "colormap", None),
-            "n_colors": getattr(img, "n_colors", None),
-            "col_high": getattr(img, "user_lim_col_high", None),
-            "col_low": getattr(img, "user_lim_col_low", None),
-            "post_process": getattr(img, "post_process", None),
-            "edges": bool(self.edges),
-            "edge_style": self.comboBox_edge_overlay_selection.currentText(),
-            "edge_params": list(edge_params),
-            "thermal_param": getattr(img, "thermal_param", None),
-        }
-        key_src = json.dumps(settings, sort_keys=True, default=str).encode("utf-8")
-        key = hashlib.md5(key_src).hexdigest()[:12]
-        dest_path_post = os.path.join(self.preview_folder, f'preview_post_{self.active_image}_{key}.PNG')
-
-        if not os.path.exists(dest_path_post):
-            if self.is_ortho_mode and not self.edges:
-                self._render_ortho_preview(img, dest_path_post, max_dim=2048)
-            else:
-                tt.process_raw_data(img, dest_path_post, edges=self.edges, edge_params=edge_params)
-                self._preview_cache_files.append(dest_path_post)
-
-            # Keep preview cache bounded to avoid filling disk
-            max_cached = 40
-            while len(self._preview_cache_files) > max_cached:
-                old = self._preview_cache_files.pop(0)
-                try:
-                    if old.startswith(self.preview_folder) and os.path.exists(old):
-                        os.remove(old)
-                except Exception:
-                    pass
-
-        self.range_slider.setHandleColorsFromColormap(self.work_image.colormap)
-
-        display_ir_path = self._get_display_safe_path(
-            dest_path_post,
-            cache_tag=f"ortho_ir_{self.active_image}_{key}",
-            max_dim=2048,
-        )
-
-        # set photo
-        self.viewer.setPhoto(QPixmap(display_ir_path))
+    def _accept_thermal_preview(self, image, pixels, key, refresh_dual):
+        if self.work_image is not image:
+            return
+        self._preview_buffer, self._preview_buffer_key = pixels, key
+        cache_for_image(image).put(key, pixels)
+        self.dest_path_post = ''
+        self.range_slider.setHandleColorsFromColormap(image.colormap)
+        self.viewer.setPhoto(wid.DualViewer._load_display_pixmap(pixels))
+        self._set_processing_busy(False)
         if self.fit_in_view:
             self.viewer.fitInView()
-
-        # pass thermal data to the viewer
-        self.viewer.set_thermal_data(img.raw_data_undis)
-
-        # add legend
-        legend_type = self._current_legend_type()
-        self.viewer.setupLegendLabel(self.work_image, legend_type=legend_type)
-
-        # set left and right views (in dual viewer)
+        self.viewer.set_thermal_data(image.raw_data_undis)
+        self.viewer.setupLegendLabel(image, legend_type=self._current_legend_type())
+        self.retrace_items()
         if self.has_rgb:
             if refresh_dual:
-                # reset the dual viewer
                 self.dual_viewer.refresh()
-            self._load_dual_preview(display_ir_path)
-            self.dual_viewer.set_legend_pixmap(
-                self.viewer.legendLabel.pixmap(),
-                visible=self.checkBox_legend.isChecked(),
-            )
-        elif hasattr(self, 'dual_viewer'):
+            self._load_dual_preview(wid.DualViewer._load_display_image(pixels),
+                                    rgb_mode='color' if self.tabWidget.currentIndex() != 1 else None)
+            self.dual_viewer.set_legend_pixmap(self.viewer.legendLabel.pixmap(),
+                                             visible=self.checkBox_legend.isChecked())
+        else:
             self.dual_viewer.clear_legend()
-
-        self.dest_path_post = dest_path_post
-
-        # check if legend is needed
         if not self.checkBox_legend.isChecked():
             self.viewer.toggleLegendVisibility()
+        image.update_temperature_histogram(self.hist_canvas, temp_unit=self.temp_unit)
+        self.statusbar.showMessage('Ready', 1000)
+        # Warm only the next raw raster. No full RGB decoding or file generation
+        # during import/prefetch, and never an unbounded queue for large folders.
+        if not self.is_ortho_mode and self.active_image + 1 < len(self.images):
+            following = copy.copy(self.images[self.active_image + 1])
+            if self.checkBox_keep_radiometric.isChecked():
+                following.thermal_param = dict(self.thermal_param)
+            self._prefetch_jobs.submit(lambda: following.ensure_data_loaded(reset_shown_values=False),
+                                       lambda _: None, lambda _: None)
 
-        # add histogram in label_summary
-        self.work_image.update_temperature_histogram(self.hist_canvas, temp_unit=self.temp_unit)
-
-       
-
-    def update_img_preview(self, refresh_dual=False):
+    def update_img_preview(self, refresh_dual=False, synchronous=False):
         self.viewer.set_thermal_data([])
         if self.skip_update:  # allows to skip image update
             return
         if self.work_image is None:
             return
+        self._preview_jobs.invalidate()
+        self._set_processing_busy(False)
         self._sync_current_image_capabilities()
 
         """
@@ -3782,32 +3834,45 @@ class DroneIrWindow(QMainWindow):
             self.fit_in_view = True
         self.current_view = copy.deepcopy(v)
 
-        if v == 1:  # if rgb view
-            rgb_path = tt.full_rgb_crop_path(self.work_image)
-            self.viewer.setPhoto(QPixmap(rgb_path))
-            # scale view
-            self.viewer.fitInView()
-            self.viewer.clean_scene()
-
-            if self.viewer.legendLabel.isVisible():
-                self.viewer.toggleLegendVisibility()
-
+        if v == 1 or (not self.is_ortho_mode and v == 2):
+            self._preview_jobs.invalidate()
+            snapshot = copy.copy(self.work_image)
+            image = self.work_image
+            edge_params = (self.edge_method, self.edge_color, self.edge_bil, self.edge_blur,
+                           self.edge_blur_size, self.edge_opacity)
+            edges = self.edges
+            ortho_path = os.path.join(self.preview_folder, 'ortho_preview.PNG') if self.is_ortho_mode else None
+            self._set_processing_busy(True)
             self.toggle_thermal_actions(enable=False)
-
-        elif (not self.is_ortho_mode) and v == 2:  # picture-in-picture
-            self.create_th_img_preview(refresh_dual=refresh_dual)
-            dest_path_post = os.path.join(self.preview_folder, 'preview_picpic.PNG')
-            img = self.work_image
-            original_th_img = copy.deepcopy(self.dest_path_post)
-
-            tt.insert_th_in_rgb_fast(img, original_th_img, dest_path_post, img, extension='JPG')
-            self.viewer.set_thermal_data([]) # avoid getting temperatures within the magnifier
-
-            self.viewer.setPhoto(QPixmap(dest_path_post))
-            self.viewer.clean_scene()
-            self.viewer.fitInView()
-
-            self.toggle_thermal_actions(enable=False)
+            self.statusbar.showMessage('Preparing RGB view…')
+            def prepare():
+                if ortho_path:
+                    self._render_ortho_preview(snapshot, ortho_path, max_dim=2048)
+                    thermal = tt.cv_read_all_path(ortho_path)
+                else:
+                    thermal = tt.thermal_preview_array(snapshot, edges, edge_params)
+                if v == 1:
+                    pixels = tt.full_rgb_crop(snapshot)
+                else:
+                    pixels = tt.insert_th_in_rgb_fast(snapshot, thermal, None, snapshot, 'JPG')
+                return pixels, thermal
+            def ready(result):
+                if self.work_image is not image or self.comboBox_view.currentIndex() != v:
+                    return
+                pixels, thermal = result
+                self._preview_buffer = thermal
+                self._preview_buffer_key = tt.thermal_preview_key(snapshot, edges, edge_params)
+                self.viewer.setPhoto(wid.DualViewer._load_display_pixmap(pixels, max_dim=None if v == 1 else 2048))
+                self.viewer.fitInView()
+                self.viewer.clean_scene()
+                self.viewer.clearLegend()
+                self.viewer.set_thermal_data([])
+                self._set_processing_busy(False)
+                self.statusbar.showMessage('Ready', 1000)
+            if synchronous:
+                ready(prepare())
+            else:
+                self._preview_jobs.submit(prepare, ready, lambda exc: self._thermal_preview_failed(image, exc))
 
 
         elif (not self.is_ortho_mode and v > 2) or (self.is_ortho_mode and v > 1):  # custom compositions
@@ -3832,11 +3897,8 @@ class DroneIrWindow(QMainWindow):
             self.toggle_thermal_actions(enable=False)
 
         else:  # IR picture
-            self.create_th_img_preview(refresh_dual=refresh_dual)
-            # add annotations
-            self.retrace_items()
-
             self.toggle_thermal_actions(enable=True)
+            self.create_th_img_preview(refresh_dual=refresh_dual, synchronous=synchronous)
 
     # AI METHODS __________________________________________________________________________
     @analysis_tool_status('Object detection')
@@ -3877,6 +3939,18 @@ class DroneIrWindow(QMainWindow):
 
 
     # GENERAL GUI METHODS __________________________________________________________________________
+    def closeEvent(self, event):
+        for runner in (self._navigation_jobs, self._preview_jobs, self._prefetch_jobs):
+            runner.invalidate()
+        for runner in getattr(self, '_area_jobs', set()):
+            runner.invalidate()
+        self._dual_rgb_request_id += 1
+        self._dual_rgb_pending = None
+        for cache in {getattr(image, 'processing_cache', None) for image in self.images}:
+            if cache is not None:
+                cache.close()
+        super().closeEvent(event)
+
     def show_radio_dock(self):
         """
         Focus the Temperature dock (radiometric controls are merged there).
@@ -3902,6 +3976,8 @@ class DroneIrWindow(QMainWindow):
         """
         if index == 1:
             self.hand_pan()
+            if self.work_image is not None and self.has_rgb and self._preview_buffer is not None:
+                self._load_dual_preview(self._preview_buffer, preserve_navigation=True)
             self.actionRectangle_meas.setDisabled(True)
             self.actionSpot_meas.setDisabled(True)
             self.actionLine_meas.setDisabled(True)

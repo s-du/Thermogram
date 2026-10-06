@@ -230,7 +230,7 @@ class EdgeFusionBackendTests(unittest.TestCase):
         image = sample_image(self.raw)
         with tempfile.TemporaryDirectory(dir=RUNTIME) as folder:
             destination = str(Path(folder) / 'thermal.PNG')
-            with patch.object(tt, 'full_rgb_crop_path', return_value='cached.png'), \
+            with patch.object(tt, 'full_rgb_crop', return_value=self.rgb), \
                  patch.object(tt, 'cv_read_all_path', return_value=self.rgb), \
                  patch.object(tt, 'get_drone_model_from_exif', side_effect=AssertionError('No EXIF lookup')):
                 tt.process_raw_data(image, destination, edges=True, edge_params=[3, 'white', True, False, 3, .7], zoom=2)

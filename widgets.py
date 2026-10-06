@@ -769,13 +769,17 @@ class DualViewer(QWidget):
 
     @staticmethod
     def _load_display_image(image_path, max_dim=2048, processing="color"):
-        cv_img = tt.cv_read_all_path(image_path)
+        if isinstance(image_path, QImage):
+            return image_path
+        if isinstance(image_path, QPixmap):
+            return image_path.toImage()
+        cv_img = image_path if isinstance(image_path, np.ndarray) else tt.cv_read_all_path(image_path)
         if cv_img is None:
             return QImage(str(image_path))
 
         if cv_img.ndim == 2:
             cv_img = cv2.cvtColor(cv_img, cv2.COLOR_GRAY2BGR)
-        elif cv_img.ndim == 3 and cv_img.shape[2] == 4:
+        elif cv_img.ndim == 3 and cv_img.shape[2] == 4 and processing not in ('color', 'full'):
             cv_img = cv2.cvtColor(cv_img, cv2.COLOR_BGRA2BGR)
 
         h, w = cv_img.shape[:2]
@@ -786,6 +790,9 @@ class DualViewer(QWidget):
             new_h = max(1, int(round(h * scale)))
             cv_img = cv2.resize(cv_img, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
+        if cv_img.ndim == 3 and cv_img.shape[2] == 4:
+            rgba = cv2.cvtColor(cv_img, cv2.COLOR_BGRA2RGBA)
+            return QImage(rgba.data, rgba.shape[1], rgba.shape[0], rgba.strides[0], QImage.Format.Format_RGBA8888).copy()
         cv_img = DualViewer._process_rgb_display(cv_img, processing)
         rgb = cv2.cvtColor(cv_img, cv2.COLOR_BGR2RGB)
         return QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888).copy()
@@ -936,8 +943,8 @@ class FullRGBPreviewWorker(QRunnable):
 
     def run(self):
         try:
-            path = tt.ensure_rgb_preview(self.img_object) if self.mode == 'color' else tt.full_rgb_crop_path(self.img_object)
-            image = DualViewer._load_display_image(path, max_dim=2048 if self.mode == 'color' else None, processing=self.mode)
+            pixels = tt.rgb_preview_array(self.img_object) if self.mode == 'color' else tt.full_rgb_crop(self.img_object)
+            image = DualViewer._load_display_image(pixels, max_dim=2048 if self.mode == 'color' else None, processing=self.mode)
             if image.isNull():
                 raise ValueError("Could not load the full-resolution RGB crop")
             self.signals.ready.emit(image)

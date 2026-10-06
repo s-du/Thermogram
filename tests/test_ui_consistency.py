@@ -280,7 +280,8 @@ class UiConsistencyTests(unittest.TestCase):
     def test_full_rgb_requests_keep_only_latest_pending_view(self):
         from main import DroneIrWindow
         window = DroneIrWindow()
-        window.work_image = SimpleNamespace(rgb_path="miniature", zoom=2.0)
+        window.work_image = SimpleNamespace(rgb_path="miniature", zoom=2.0, x_offset=0, y_offset=0,
+                                             dim_undis_ir=(60, 40), drone_model=SimpleNamespace())
         window.has_rgb = True
         pool = Mock()
         miniature = QPixmap(120, 80)
@@ -289,6 +290,9 @@ class UiConsistencyTests(unittest.TestCase):
         thermal.fill(Qt.GlobalColor.gray)
         full_image = QImage(2400, 1600, QImage.Format.Format_RGB888)
         full_image.fill(Qt.GlobalColor.white)
+        from tools.processing_cache import cache_for_image
+        from tools import thermal_tools as tt
+        cache_for_image(window.work_image).put(tt.rgb_cache_key(window.work_image, preview=True), 'miniature')
         try:
             with patch.object(window, "_DroneIrWindow__pool", pool):
                 with patch.object(DualViewer, "_load_display_pixmap", side_effect=lambda path, **kwargs: miniature if path == "miniature" else thermal):
@@ -307,7 +311,7 @@ class UiConsistencyTests(unittest.TestCase):
                     self.assertEqual(pool.start.call_count, 2)
                     last_worker = pool.start.call_args.args[0]
                     self.assertEqual(last_worker.mode, "sobel")
-                    with patch("widgets.tt.full_rgb_crop_path", return_value="full_crop") as full_crop:
+                    with patch("widgets.tt.full_rgb_crop", return_value="full_crop") as full_crop:
                         with patch.object(DualViewer, "_load_display_image", return_value=full_image) as load_image:
                             last_worker.run()
                     full_crop.assert_called_once()
@@ -325,7 +329,7 @@ class UiConsistencyTests(unittest.TestCase):
                 received = []
                 worker = FullRGBPreviewWorker(SimpleNamespace(), mode)
                 worker.signals.ready.connect(received.append)
-                with patch("widgets.tt.full_rgb_crop_path", return_value="native_crop"):
+                with patch("widgets.tt.full_rgb_crop", return_value=rgb):
                     with patch("widgets.tt.cv_read_all_path", return_value=rgb):
                         worker.run()
                 self.assertEqual(len(received), 1)

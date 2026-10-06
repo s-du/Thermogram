@@ -149,7 +149,7 @@ class EdgeFusionDialog(QDialog):
         # Snapshot alignment; the worker never changes the loaded dataset.
         snapshot = copy.copy(image)
         self.engine = engine or EdgeFusionEngine(image.raw_data_undis,
-            lambda: tt.cv_read_all_path(tt.full_rgb_crop_path(snapshot)))
+            lambda: tt.full_rgb_crop(snapshot))
         self._generation = 0
         self._closed = self._updating = self._saving = False
         self._worker = self._save_worker = self._pending = self._result = None

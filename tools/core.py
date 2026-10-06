@@ -19,6 +19,9 @@ import subprocess
 from types import SimpleNamespace
 from threading import Lock
 import hashlib
+import tempfile
+import uuid
+from tools.processing_cache import cache_for_image, file_signature
 from utils.ui import AnnotationLabel, annotation_marker, configure_annotation_item
 
 
@@ -147,10 +150,13 @@ def print_exif(img_path):
 
 
 def extract_exif(img_path):
-    img = Image.open(img_path)
-    infos = img.getexif()
-
-    return infos
+    with Image.open(img_path) as img:
+        # Ensure nested metadata is parsed before closing the file handle.
+        infos = img.getexif()
+        for tag in (34665, 34853):
+            if tag in infos:
+                infos.get_ifd(tag)
+        return infos
 
 
 def get_drone_model(img_path):
@@ -300,6 +306,7 @@ def read_dji_image(img_in, raw_out, param={'emissivity': 0.95, 'distance': 5, 'h
             # flight-folder names must remain literal paths, not cmd syntax.
             shell=False,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+            timeout=60,
         )
 
         _tlog(f"dji_irp.exe: {(time.perf_counter() - t0) * 1000:.1f} ms ({os.path.basename(str(img_in))})")
@@ -310,7 +317,7 @@ def read_dji_image(img_in, raw_out, param={'emissivity': 0.95, 'distance': 5, 'h
         print("STDERR:")
         print(result.stderr)"""
 
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeError(f'Could not run DJI SDK for {os.path.basename(str(img_in))}: {exc}') from exc
     if result.returncode != 0:
         detail = ((result.stderr or '') + '\n' + (result.stdout or '')).strip()
@@ -368,18 +375,20 @@ _RAW_EXTRACTION_LOCKS = tuple(Lock() for _ in range(32))
 
 
 def extract_raw_data(param, ir_img_path, undistorder_ir):
-    # SDK writes beside the source. Browsing while exporting the same capture
-    # must not read/delete another job's temporary RAW file.
+    # Unique SDK output lives in the system temp folder, never beside source
+    # photographs (the bundled SDK honors its explicit -o argument).
     key = hashlib.sha256(os.path.normcase(os.path.abspath(ir_img_path)).encode()).digest()[0]
     with _RAW_EXTRACTION_LOCKS[key % len(_RAW_EXTRACTION_LOCKS)]:
         return _extract_raw_data(param, ir_img_path, undistorder_ir)
 
 
 def _extract_raw_data(param, ir_img_path, undistorder_ir):
+    with tempfile.TemporaryDirectory(prefix='thermogram-sdk-') as directory:
+        return _extract_raw_to_path(param, ir_img_path, undistorder_ir, Path(directory, 'temperatures.raw'))
 
-    # Step 1: Create raw file
+
+def _extract_raw_to_path(param, ir_img_path, undistorder_ir, new_raw_path):
     _, filename = os.path.split(str(ir_img_path))
-    new_raw_path = Path(ir_img_path).with_suffix('.raw')
     _ = read_dji_image(str(ir_img_path), str(new_raw_path), param=param)
 
     try:
@@ -411,9 +420,8 @@ def _extract_raw_data(param, ir_img_path, undistorder_ir):
 # CORE CLASSES _____________________________________
 class CameraUndistorter:
     def __init__(self, xml_path):
+        self.xml_path = str(xml_path)
         self.K, self.d, self.calibration_size = self.read_matrices(xml_path)
-        self._cache = {}
-        self._preserve_size_cache = {}
 
     def read_matrices(self, xml_path):
         cv_file = cv2.FileStorage(xml_path, cv2.FILE_STORAGE_READ)
@@ -465,19 +473,18 @@ class CameraUndistorter:
     def undis(self, cv_img):
         h, w = cv_img.shape[:2]
 
-        cache_key = (w, h)
-        if cache_key not in self._cache:
+        cache_key = ('ir-remap', file_signature(self.xml_path), w, h)
+        def create_maps():
             camera_matrix = self.camera_matrix_for_size(w, h)
             newcam, roi = cv2.getOptimalNewCameraMatrix(camera_matrix, self.d, (w, h), 1, (w, h))
-            self._cache[cache_key] = (camera_matrix, newcam, roi)
-        camera_matrix, newcam, roi = self._cache[cache_key]
-
-        # Undistort image
-        dest = cv2.undistort(cv_img, camera_matrix, self.d, None, newcam)
+            maps = cv2.initUndistortRectifyMap(camera_matrix, self.d, None, newcam, (w, h), cv2.CV_16SC2)
+            return (*maps, roi)
+        map_x, map_y, roi = cache_for_image(self).get_or_create(cache_key, create_maps)
+        dest = cv2.remap(cv_img, map_x, map_y, cv2.INTER_LINEAR)
 
         # Crop the image based on the region of interest (ROI)
         x, y, w_roi, h_roi = roi
-        dest = dest[y:y + h_roi, x:x + w_roi]
+        dest = dest[y:y + h_roi, x:x + w_roi].copy()
 
         # Get dimensions
         height, width = dest.shape[:2]
@@ -497,9 +504,8 @@ class CameraUndistorter:
             raise ValueError("Cannot undistort an empty image")
 
         height, width = cv_img.shape[:2]
-        cache_key = (width, height)
-        cached_maps = self._preserve_size_cache.get(cache_key)
-        if cached_maps is None:
+        cache_key = ('rgb-remap', file_signature(self.xml_path), width, height)
+        def create_maps():
             camera_matrix = self.camera_matrix_for_size(width, height)
             map_x, map_y = cv2.initUndistortRectifyMap(
                 camera_matrix,
@@ -509,13 +515,8 @@ class CameraUndistorter:
                 (width, height),
                 cv2.CV_16SC2,
             )
-            # A full-resolution M4T map is large. Keep only the most recently
-            # used resolution (normally miniature or full size), rather than
-            # retaining both for the lifetime of the project.
-            self._preserve_size_cache.clear()
-            self._preserve_size_cache[cache_key] = (map_x, map_y)
-        else:
-            map_x, map_y = cached_maps
+            return map_x, map_y
+        map_x, map_y = cache_for_image(self).get_or_create(cache_key, create_maps)
         dest = cv2.remap(
             cv_img,
             map_x,
@@ -679,6 +680,7 @@ class ProcessedIm:
             y_offset=None,
             extend=None,
             correct_rgb_distortion=False,
+            processing_cache=None,
     ):
         # General infos
         self.path = path
@@ -686,6 +688,9 @@ class ProcessedIm:
         self.rgb_path_original = original_path
         self.preview_path = ''
         self.undistorder_ir = undistorder_ir
+        self.processing_cache = processing_cache
+        self._raw_key = None
+        self._data_cache_identity = uuid.uuid4().hex
 
         # Colormap infos
         self.colormap = 'Greys_r'
@@ -763,13 +768,34 @@ class ProcessedIm:
         return self._gps_latlon
 
     def ensure_data_loaded(self, reset_shown_values=True):
-        if not self.has_data:
+        if (not self.has_data or self.raw_data is None or self.raw_data_undis is None or
+                (self._raw_key is not None and self._raw_key != self.raw_cache_key(self.thermal_param))):
             self.update_data_from_param(self.thermal_param, reset_shown_values=reset_shown_values)
 
+    def raw_cache_key(self, params):
+        return ('thermal-v2', file_signature(self.path),
+                file_signature(getattr(self.undistorder_ir, 'xml_path', '')),
+                id(self.undistorder_ir), tuple(sorted(dict(params).items())))
+
+    def release_data(self):
+        """Release this image's raw references, not its measurements/settings."""
+        if getattr(self, 'is_ortho', False):
+            return  # Orthomosaic matrices are imported work data, not SDK-derived caches.
+        self.raw_data = self.raw_data_undis = None
+        self.has_data = False
+
     def update_data_from_param(self, new_params, reset_shown_values=True):
-        # print(new_params)
-        self.thermal_param = new_params
-        self.raw_data, self.raw_data_undis = extract_raw_data(self.thermal_param, self.path, self.undistorder_ir)
+        params = dict(new_params)
+        key = self.raw_cache_key(params)
+        # Extract transactionally. A rejected SDK call must not change the
+        # image's previous parameters or replace valid measurement data.
+        raw, undistorted = cache_for_image(self).get_or_create(
+            key, lambda: extract_raw_data(params, self.path, self.undistorder_ir))
+        if self._raw_key is not None and self._raw_key != key:
+            self._measurement_data_dirty = True
+        self.thermal_param = params
+        self.raw_data, self.raw_data_undis = raw, undistorted
+        self._raw_key = key
 
         if self.raw_data_undis is not None and self.raw_data_undis.ndim >= 2:
             output_dim_undis_ir = (int(self.raw_data_undis.shape[1]), int(self.raw_data_undis.shape[0]))
@@ -782,7 +808,7 @@ class ProcessedIm:
 
         self.tmin = np.amin(self.raw_data)
         self.tmax = np.amax(self.raw_data)
-        if reset_shown_values:
+        if reset_shown_values or self.tmin_shown is None or self.tmax_shown is None:
             self.tmin_shown = self.tmin
             self.tmax_shown = self.tmax
 
@@ -813,26 +839,13 @@ class ProcessedIm:
         ref_mean = float(np.mean(ref_raw_data))
         ref_std = float(np.std(ref_raw_data))
 
-        # The DJI SDK always writes <image_stem>.raw next to the source image,
-        # ignoring any custom -o path.  Reuse the standard .raw path sequentially.
-        raw_path = Path(self.path).with_suffix('.raw')
-
         def cost(refl_temp):
             trial_param = dict(self.thermal_param)
             trial_param['reflection'] = float(refl_temp)
-            try:
-                read_dji_image(str(self.path), str(raw_path), param=trial_param)
-                with open(raw_path, 'rb') as fd:
-                    f = np.fromfile(fd, dtype='<f4')
-                raw = f.reshape(self.raw_data.shape)
-                trial_mean = float(np.mean(raw))
-                trial_std = float(np.std(raw))
-                return (trial_mean - ref_mean) ** 2 + 0.25 * (trial_std - ref_std) ** 2
-            finally:
-                try:
-                    os.remove(raw_path)
-                except OSError:
-                    pass
+            raw, _ = extract_raw_data(trial_param, self.path, self.undistorder_ir)
+            trial_mean = float(np.mean(raw))
+            trial_std = float(np.std(raw))
+            return (trial_mean - ref_mean) ** 2 + 0.25 * (trial_std - ref_std) ** 2
 
         result = minimize_scalar(cost, bounds=refl_bounds, method='bounded',
                                  options={'xatol': 0.05, 'maxiter': 30})
@@ -941,7 +954,7 @@ class ProcessedIm:
         ax.grid(True, linestyle='--', linewidth=0.3, alpha=0.4)
 
         fig.tight_layout(rect=[0.05, 0.05, 0.95, 0.95])  # adds breathing room
-        canvas.draw()
+        canvas.draw_idle()
 
 
 class OrthoProcessedIm(ProcessedIm):
@@ -1341,16 +1354,18 @@ class RectMeas:
         return coord
 
     def compute_temp_data(self, coords, raw_data):
-        p1 = coords[0]
-        p2 = coords[1]
+        sx, sy = getattr(self, '_scene_scale', (1., 1.))
+        p1 = QPointF(coords[0].x() * sx, coords[0].y() * sy)
+        p2 = QPointF(coords[1].x() * sx, coords[1].y() * sy)
 
         x1, y1, x2, y2 = self._normalized_clipped_rect(p1, p2, raw_data.shape[1], raw_data.shape[0])
+        self._raw_roi_origin = x1, y1
 
         # crop data to last rectangle
         if x2 <= x1 or y2 <= y1:
             self.data_roi = np.empty((0, 0), dtype=raw_data.dtype)
             return
-        self.data_roi = raw_data[y1:y2, x1:x2]
+        self.data_roi = raw_data[y1:y2, x1:x2].copy()
 
     @staticmethod
     def _normalized_clipped_rect(p1, p2, width, height):
@@ -1370,7 +1385,7 @@ class RectMeas:
         p1 = coords[0]
         p2 = coords[1]
 
-        cv_ir = cv_read_all_path(ir_path)
+        cv_ir = ir_path if isinstance(ir_path, np.ndarray) else cv_read_all_path(ir_path)
         if cv_ir is None or cv_ir.size == 0:
             return np.empty((0, 0, 3), dtype=np.uint8), None
         h_ir, w_ir = cv_ir.shape[:2]
@@ -1378,15 +1393,17 @@ class RectMeas:
         raw_h, raw_w = raw_data.shape[:2]
         sx = float(raw_w) / float(max(1, w_ir))
         sy = float(raw_h) / float(max(1, h_ir))
+        self._scene_scale = sx, sy
         p1_raw = QPointF(p1.x() * sx, p1.y() * sy)
         p2_raw = QPointF(p2.x() * sx, p2.y() * sy)
         x1, y1, x2, y2 = self._normalized_clipped_rect(p1_raw, p2_raw, raw_w, raw_h)
+        self._raw_roi_origin = x1, y1
 
         # crop thermal raw ROI
         if x2 <= x1 or y2 <= y1:
             self.data_roi = np.empty((0, 0), dtype=raw_data.dtype)
             return np.empty((0, 0, 3), dtype=np.uint8), None
-        self.data_roi = raw_data[y1:y2, x1:x2]
+        self.data_roi = raw_data[y1:y2, x1:x2].copy()
 
         ir_x1, ir_y1, ir_x2, ir_y2 = self._normalized_clipped_rect(p1, p2, w_ir, h_ir)
         roi_ir = cv_ir[ir_y1:ir_y2, ir_x1:ir_x2]
@@ -1395,10 +1412,10 @@ class RectMeas:
         p2 = (p2.x(), p2.y())
 
         if self.has_rgb:
-            if not rgb_path or not os.path.isabs(rgb_path) or not os.path.exists(rgb_path):
+            if not isinstance(rgb_path, np.ndarray) and (not rgb_path or not os.path.isabs(rgb_path) or not os.path.exists(rgb_path)):
                 roi_rgb = np.empty((0, 0, 3), dtype=np.uint8)
                 return roi_ir, roi_rgb
-            cv_rgb = cv_read_all_path(rgb_path)
+            cv_rgb = rgb_path if isinstance(rgb_path, np.ndarray) else cv_read_all_path(rgb_path)
             if cv_rgb is None or cv_rgb.size == 0:
                 roi_rgb = np.empty((0, 0, 3), dtype=np.uint8)
                 return roi_ir, roi_rgb
@@ -1459,7 +1476,7 @@ class RectMeas:
             [f'Max. Temp. [{suffix}]', str(self._display_temp(self.tmax, temp_unit))],
             [f'Min. Temp. [{suffix}]', str(self._display_temp(self.tmin, temp_unit))],
             [f'Average Temp. [{suffix}]', str(self._display_temp(self.tmean, temp_unit))],
-            [f'Std. Dev. Temp. [{suffix}]', str(self._display_temp(self.tstd, temp_unit))]
+            [f'Std. Dev. Temp. [{suffix}]', str(self.tstd * (1.8 if temp_unit == 'F' else 1))]
         ]
         return highlights
 
@@ -1479,8 +1496,10 @@ class RectMeas:
             return
         min_index = np.unravel_index(np.argmin(np.where(finite, data, np.inf)), data.shape)
         max_index = np.unravel_index(np.argmax(np.where(finite, data, -np.inf)), data.shape)
-        xmin, ymin = min_index[1] + x_t_l, min_index[0] + y_t_l
-        xmax, ymax = max_index[1] + x_t_l, max_index[0] + y_t_l
+        sx, sy = getattr(self, '_scene_scale', (1., 1.))
+        origin_x, origin_y = getattr(self, '_raw_roi_origin', (x_t_l * sx, y_t_l * sy))
+        xmin, ymin = (min_index[1] + origin_x) / sx, (min_index[0] + origin_y) / sy
+        xmax, ymax = (max_index[1] + origin_x) / sx, (max_index[0] + origin_y) / sy
 
         suffix = self._unit_suffix(temp_unit)
         temp_min = str(round(self._display_temp(self.tmin, temp_unit), 2)) + suffix

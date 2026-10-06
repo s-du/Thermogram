@@ -19,6 +19,7 @@ from scipy.signal import argrelextrema
 from scipy.optimize import least_squares
 from blend_modes import dodge, multiply, overlay, normal
 from tools.core import *
+from tools.processing_cache import cache_for_image, file_signature
 
 # PySide6 imports
 from PyQt6 import QtCore
@@ -105,106 +106,90 @@ def read_rgb_for_export(img_obj, undistort_rgb=False):
     )
 
 
-_RGB_CROP_LOCKS = tuple(Lock() for _ in range(16))
+def rgb_cache_key(img_obj, undistort_rgb=None, preview=False):
+    correction = bool(getattr(img_obj, 'correct_rgb_distortion', False)) if undistort_rgb is None else bool(undistort_rgb)
+    return ('rgb-preview-v2' if preview else 'rgb-native-v2',
+            file_signature(getattr(img_obj, 'rgb_path_original', '') or getattr(img_obj, 'rgb_path', '')),
+            img_obj.zoom, img_obj.x_offset, img_obj.y_offset, tuple(img_obj.dim_undis_ir), correction,
+            file_signature(getattr(img_obj.drone_model, 'rgb_xml_path', '')) if correction else None)
+
+
+def rgb_preview_array(img_obj):
+    if getattr(img_obj, 'is_ortho', False):
+        return cv_read_all_path(img_obj.rgb_path)
+    def create():
+        rgb = read_rgb_for_processing(img_obj, reduction=2)
+        if rgb is None:
+            raise ValueError(f'Could not read RGB image: {img_obj.rgb_path_original}')
+        params = SimpleNamespace(dim_undis_ir=img_obj.dim_undis_ir, zoom=img_obj.zoom,
+                                 x_offset=img_obj.x_offset / 2, y_offset=img_obj.y_offset / 2)
+        crop = match_rgb_custom_parameters_zoom(rgb, params)
+        if crop is None or not crop.size:
+            raise ValueError('Empty matched RGB preview')
+        scale = min(.6, 2048 / max(crop.shape[:2]))
+        return cv2.resize(crop, (max(1, round(crop.shape[1] * scale)), max(1, round(crop.shape[0] * scale))),
+                          interpolation=cv2.INTER_AREA)
+    return cache_for_image(img_obj).get_or_create(rgb_cache_key(img_obj, preview=True), create)
+
+
+def full_rgb_crop(img_obj, undistort_rgb=None):
+    """Lossless native crop in RAM; annotations/exports never use a fast preview."""
+    if getattr(img_obj, 'is_ortho', False):
+        return cv_read_all_path(img_obj.rgb_path)
+    if not getattr(img_obj, 'rgb_path_original', ''):
+        raise ValueError('The original RGB image is required for a full-resolution crop')
+    correction = bool(getattr(img_obj, 'correct_rgb_distortion', False)) if undistort_rgb is None else bool(undistort_rgb)
+    def create():
+        rgb = read_rgb_for_export(img_obj, undistort_rgb=correction)
+        crop = match_rgb_custom_parameters_zoom(rgb, img_obj)
+        if crop is None or not crop.size:
+            raise ValueError('Empty matched RGB crop')
+        # A view would retain the uncropped 8K source outside the LRU budget.
+        return np.ascontiguousarray(crop).copy()
+    return cache_for_image(img_obj).get_or_create(rgb_cache_key(img_obj, correction), create)
 
 
 def ensure_rgb_preview(img_obj):
-    """Create only the visited image's reduced crop, never a native RGB crop."""
+    """Optional file bridge; ordinary dual-view previews use rgb_preview_array."""
     if getattr(img_obj, 'is_ortho', False):
         return img_obj.rgb_path
-    source = img_obj.rgb_path_original
-    source_stat = os.stat(source)
-    settings = (source, source_stat.st_size, source_stat.st_mtime_ns, img_obj.zoom,
-                img_obj.x_offset, img_obj.y_offset, img_obj.dim_undis_ir,
-                getattr(img_obj, 'correct_rgb_distortion', False))
-    key = hashlib.sha256(repr(settings).encode('utf-8')).hexdigest()[:24]
-    directory = os.path.dirname(img_obj.rgb_path)
-    destination = os.path.join(directory, f'rgb_preview_{key}.JPG')
-    with _RGB_CROP_LOCKS[int(key[:2], 16) % len(_RGB_CROP_LOCKS)]:
-        if not os.path.isfile(destination):
-            rgb = read_rgb_for_processing(img_obj, reduction=2)
-            if rgb is None:
-                raise ValueError(f'Could not read RGB image: {source}')
-            params = SimpleNamespace(dim_undis_ir=img_obj.dim_undis_ir, zoom=img_obj.zoom,
-                                     x_offset=img_obj.x_offset / 2, y_offset=img_obj.y_offset / 2)
-            crop = match_rgb_custom_parameters_zoom(rgb, params)
-            if crop is None or not crop.size:
-                raise ValueError(f'Empty RGB preview crop: {source}')
-            scale = min(.6, 2048 / max(crop.shape[:2]))
-            crop = cv2.resize(crop, (max(1, round(crop.shape[1] * scale)),
-                                    max(1, round(crop.shape[0] * scale))), interpolation=cv2.INTER_AREA)
-            os.makedirs(directory, exist_ok=True)
-            cv_write_all_path(crop, destination, extension='JPG')
+    destination = cache_for_image(img_obj).materialize(
+        rgb_cache_key(img_obj, preview=True), rgb_preview_array(img_obj), '.jpg')
     img_obj.rgb_preview_path = destination
     return destination
 
 
 def full_rgb_crop_path(img_obj, undistort_rgb=None):
-    """Lazily cache a lossless, native-resolution crop aligned to the IR.
-
-    ``rgb_path`` remains the import miniature. No source decoding or cache
-    creation occurs until a full crop is requested by a consumer.
-    Orthomosaics already contain an aligned crop and must not be cropped again.
-    """
-    if getattr(img_obj, "is_ortho", False):
+    """Lazy, lossless session file for path-only consumers such as reports."""
+    if getattr(img_obj, 'is_ortho', False):
         return os.path.abspath(img_obj.rgb_path)
-    source = getattr(img_obj, "rgb_path_original", "")
-    if not source:
-        if not getattr(img_obj, "rgb_path", ""):
-            return ""
-        raise ValueError("The original RGB image is required for a full-resolution crop")
-    source = os.path.abspath(source)
-    source_stat = os.stat(source)
-    correction = bool(getattr(img_obj, "correct_rgb_distortion", False)) if undistort_rgb is None else bool(undistort_rgb)
-    calibration = getattr(getattr(img_obj, "drone_model", None), "rgb_xml_path", "") if correction else ""
-    calibration_stat = os.stat(calibration) if calibration else None
-    settings = {
-        "version": 1,
-        "source": source,
-        "source_stat": (source_stat.st_size, source_stat.st_mtime_ns),
-        "zoom": img_obj.zoom,
-        "x_offset": img_obj.x_offset,
-        "y_offset": img_obj.y_offset,
-        "dim_undis_ir": img_obj.dim_undis_ir,
-        "correct_rgb_distortion": correction,
-        "calibration": calibration,
-        "calibration_stat": (calibration_stat.st_size, calibration_stat.st_mtime_ns) if calibration_stat else None,
-    }
-    key = hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
-    miniature = getattr(img_obj, "rgb_path", "")
-    cache_dir = os.path.join(os.path.dirname(os.path.abspath(miniature or source)), "full_resolution")
-    destination = os.path.join(cache_dir, f"rgb_full_{key}.png")
-    # Striped locks bound bookkeeping even for datasets containing thousands
-    # of images, and prevent concurrent consumers from decoding the same source.
-    with _RGB_CROP_LOCKS[int(key[:2], 16) % len(_RGB_CROP_LOCKS)]:
-        if os.path.isfile(destination):
-            return destination
-        rgb = read_rgb_for_export(img_obj, undistort_rgb=correction)
-        crop = match_rgb_custom_parameters_zoom(rgb, img_obj)
-        if crop is None or crop.size == 0:
-            raise ValueError(f"RGB matching produced an empty crop for: {source}")
-        os.makedirs(cache_dir, exist_ok=True)
-        success, encoded = cv2.imencode(".png", crop, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-        if not success:
-            raise ValueError(f"Could not encode full RGB crop: {source}")
-        # Publish atomically so other consumers never read an incomplete file.
-        with tempfile.NamedTemporaryFile(dir=cache_dir, suffix=".tmp", delete=False) as temporary:
-            temporary_path = temporary.name
-            temporary.write(encoded.tobytes())
-        try:
-            os.replace(temporary_path, destination)
-        finally:
-            if os.path.exists(temporary_path):
-                os.remove(temporary_path)
-        return destination
+    if not getattr(img_obj, 'rgb_path_original', '') and not getattr(img_obj, 'rgb_path', ''):
+        return ''
+    return cache_for_image(img_obj).materialize(rgb_cache_key(img_obj, undistort_rgb),
+                                               full_rgb_crop(img_obj, undistort_rgb))
 
 
 def rgb_crop_for_export(img_obj, undistort_rgb=False):
     """Export a native-resolution crop with the chosen RGB lens correction."""
-    crop = cv_read_all_path(full_rgb_crop_path(img_obj, undistort_rgb=undistort_rgb))
+    crop = full_rgb_crop(img_obj, undistort_rgb=undistort_rgb)
     if crop is None or crop.size == 0:
         raise ValueError(f"RGB matching produced an empty crop for: {img_obj.rgb_path_original}")
     return crop
+
+
+def thermal_preview_key(image, edges=False, edge_params=()):
+    return ('thermal-preview-v2', file_signature(image.path), getattr(image, '_raw_key', None) or
+            getattr(image, '_data_cache_identity', id(image)),
+            tuple(sorted(image.thermal_param.items())), image.tmin_shown, image.tmax_shown,
+            image.colormap, image.n_colors, image.user_lim_col_high, image.user_lim_col_low, image.post_process,
+            bool(edges), tuple(edge_params) if edges else (), rgb_cache_key(image) if edges else None)
+
+
+def thermal_preview_array(image, edges=False, edge_params=()):
+    def create():
+        rendered = process_raw_data(image, None, edges=edges, edge_params=edge_params)
+        return cv2.cvtColor(np.asarray(rendered), cv2.COLOR_RGB2BGR)
+    return cache_for_image(image).get_or_create(thermal_preview_key(image, edges, edge_params), create)
 
 
 def save_rgb_export(cv_img, source_path, dest_path, file_format='PNG', remove_exif=False):
@@ -1419,7 +1404,7 @@ def add_lines_from_rgb(path_ir, cv_match_rgb_img, drone_model, mode=1, color='wh
     try:
         # 1) load IR image
         try:
-            ir_img = Image.open(path_ir).convert('RGB')  # Ensure IR image is RGB for blending
+            ir_img = path_ir.convert('RGB') if isinstance(path_ir, Image.Image) else Image.open(path_ir).convert('RGB')
         except FileNotFoundError:
             error(f"Thermal image file not found at {path_ir}")
             raise FileOperationError(f"Thermal image file not found at {path_ir}")
@@ -1463,7 +1448,7 @@ def add_lines_from_rgb(path_ir, cv_match_rgb_img, drone_model, mode=1, color='wh
         traceback.print_exc() # Print stack trace for debugging
         # Attempt to return original IR image as fallback
         try:
-            return Image.open(path_ir).convert('RGB')
+            return path_ir.convert('RGB') if isinstance(path_ir, Image.Image) else Image.open(path_ir).convert('RGB')
         except Exception as fallback_e:
             error(f"Fallback failed: Could not return original image {path_ir}: {fallback_e}")
             raise ThermogramError(f"Failed to process edges or return original image for {path_ir}")
@@ -1555,7 +1540,11 @@ def find_local_extrema(data, order=20, max_points=4):
     return np.array(sorted_maxima), np.array(sorted_minima)
 
 def compute_delta(img_path, thermal_param):
-    raw_out = Path(img_path).with_suffix('.raw')
+    with tempfile.TemporaryDirectory(prefix='thermogram-sdk-') as directory:
+        return _compute_delta_path(img_path, thermal_param, Path(directory, 'temperatures.raw'))
+
+
+def _compute_delta_path(img_path, thermal_param, raw_out):
     read_dji_image(img_path, str(raw_out), thermal_param)
 
     try:
@@ -1589,7 +1578,7 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
         img_object.update_data_from_param(radio_param, reset_shown_values=change_shown or
                                          img_object.tmin_shown is None or img_object.tmax_shown is None)
 
-    if not img_object.has_data:
+    if not img_object.has_data or img_object.raw_data is None or img_object.raw_data_undis is None:
         if radio_param:
             img_object.update_data_from_param(radio_param, reset_shown_values=change_shown)
         else:
@@ -1600,7 +1589,7 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
         im = img_object.raw_data_undis
     else:
         im = img_object.raw_data
-    exif = img_object.exif
+    exif = img_object.exif if dest_path is not None else None
 
     if export_tif:
         # Skip all visual processing; TIFF contains the original float values.
@@ -1641,7 +1630,7 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
         post_process = defaults["post_process"]
 
     # compute new normalized temperature
-    thermal_normalized = (im - tmin) / (tmax - tmin)
+    thermal_normalized = (im - tmin) / max(float(tmax - tmin), 1e-6)
 
     # get colormap
     custom_cmap = _legend_colormap({'colormap': colormap, 'n_colors': n_colors}).copy()
@@ -1663,10 +1652,7 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
                                          Image.LANCZOS)  # Use LANCZOS interpolation for high-quality upscaling
 
     if post_process == 'none':
-        if dest_path.endswith('JPG'):
-            img_thermal.save(dest_path, exif=exif, quality=99)
-        elif dest_path.endswith('PNG'):
-            img_thermal.save(dest_path, exif=exif, compression_level=0)
+        pass
     elif post_process in ['denoise - light', 'denoise - medium', 'denoise - strong']:
         if post_process == 'denoise - light':
             denoise_factor = 3
@@ -1685,10 +1671,7 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
         denoised_rgb = denoised[:, :, ::-1]  # BGR to RGB
         img_denoised = Image.fromarray(denoised_rgb)
 
-        if dest_path.endswith('JPG'):
-            img_denoised.save(dest_path, exif=exif, quality=99)
-        elif dest_path.endswith('PNG'):
-            img_denoised.save(dest_path, exif=exif, compression_level=0)
+        img_thermal = img_denoised
     elif post_process == 'sharpen'or post_process == 'sharpen + denoise':
         img_th_sharpened = img_thermal.filter(ImageFilter.SHARPEN)
 
@@ -1703,18 +1686,12 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
             # Convert back to PIL (RGB)
             denoised_rgb = denoised[:, :, ::-1]  # BGR to RGB
             img_th_sharpened = Image.fromarray(denoised_rgb)
-        if dest_path.endswith('JPG'):
-            img_th_sharpened.save(dest_path, exif=exif, quality=99)
-        elif dest_path.endswith('PNG'):
-            img_th_sharpened.save(dest_path, exif=exif, compression_level=0)
+        img_thermal = img_th_sharpened
     elif post_process == 'sharpen strong':
         img_th_sharpened = img_thermal.filter(ImageFilter.SHARPEN)
         img_th_sharpened2 = img_th_sharpened.filter(ImageFilter.SHARPEN)
 
-        if dest_path.endswith('JPG'):
-            img_th_sharpened2.save(dest_path, exif=exif, quality=99)
-        elif dest_path.endswith('PNG'):
-            img_th_sharpened2.save(dest_path, exif=exif, compression_level=0)
+        img_thermal = img_th_sharpened2
 
     elif post_process == 'edge (simple)':
         img_th_smooth = img_thermal.filter(ImageFilter.SMOOTH)
@@ -1732,18 +1709,11 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
         blended_img = np.uint8(blended)
         blended_img_raw = Image.fromarray(blended_img)
         blended_img_raw = blended_img_raw.convert('RGB')
-        if dest_path.endswith('JPG'):
-            blended_img_raw.save(dest_path, exif=exif, quality=99)
-        elif dest_path.endswith('PNG'):
-            blended_img_raw.save(dest_path, exif=exif, compression_level=0)
+        img_thermal = blended_img_raw
     elif post_process == 'smooth':
         img_th_smooth = img_thermal.filter(ImageFilter.SMOOTH)
-        if dest_path.endswith('JPG'):
-            img_th_smooth.save(dest_path, exif=exif, quality=99)
-        elif dest_path.endswith('PNG'):
-            img_th_smooth.save(dest_path, exif=exif, compression_level=0)
+        img_thermal = img_th_smooth
     elif post_process in ['contours', 'contours blended', 'contours soft']:
-        print('go contours')
         thermal_normalized_clipped = np.clip(thermal_normalized, 0, 1)
 
         # Generate a blank canvas to draw contours on, in grayscale for thresholding
@@ -1752,7 +1722,7 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
         contour_canvas = np.full((height, width, 3), 255, dtype=np.uint8)
 
         # Define specific levels for the contour plot, scaled between 0 and 1
-        levels = np.linspace(0, 1, num=img_object.n_colors)  # Adjust number of levels as needed
+        levels = np.linspace(0, 1, num=n_colors)
 
         # Convert thermal_normalized to a suitable format for finding contours
         thermal_for_contours = np.uint8(255 * thermal_normalized_clipped)  # Use clipped version
@@ -1794,34 +1764,28 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
             img_with_contours = Image.fromarray(contour_canvas)
         else:
             img_with_contours = Image.fromarray(blended_img)
-        if dest_path.endswith('JPG'):
-            img_with_contours.save(dest_path, exif=exif, quality=99)
-        elif dest_path.endswith('PNG'):
-            img_with_contours.save(dest_path, exif=exif, compression_level=0)
+        img_thermal = img_with_contours
 
 
     # check if edges need to be added (parameter 'edge' is a boolean)
     if edges and (getattr(img_object, 'rgb_path_original', '') or getattr(img_object, 'is_ortho', False)):
         ed_met, ed_col, ed_bil, ed_blur, ed_bl_sz, ed_op = edge_params
         drone_model = img_object.drone_model
-        cv_match_rgb_img = cv_read_all_path(full_rgb_crop_path(img_object))
+        cv_match_rgb_img = full_rgb_crop(img_object)
         cv_match_rgb_img = rgb_in_thermal_coordinates(img_object, cv_match_rgb_img, undis=undis)
 
         # Use the extracted mode directly
-        edged_image = add_lines_from_rgb(dest_path, cv_match_rgb_img, drone_model, mode=ed_met, color=ed_col,
+        img_thermal = add_lines_from_rgb(img_thermal, cv_match_rgb_img, drone_model, mode=ed_met, color=ed_col,
                                          bilateral=ed_bil, blur=ed_blur, blur_size=ed_bl_sz, opacity=ed_op,
                                          reference_size=(im.shape[1], im.shape[0]))
 
-        if exif is None:
-            if dest_path.endswith('JPG'):
-                edged_image.save(dest_path, exif=exif, quality=99)
-            elif dest_path.endswith('PNG'):
-                edged_image.save(dest_path, exif=exif, compression_level=0)
+    if dest_path is not None:
+        options = {'exif': exif} if exif else {}
+        if str(dest_path).lower().endswith(('.jpg', '.jpeg')):
+            img_thermal.save(dest_path, quality=99, **options)
         else:
-            if dest_path.endswith('JPG'):
-                edged_image.save(dest_path, exif=exif, quality=99)
-            elif dest_path.endswith('PNG'):
-                edged_image.save(dest_path, exif=exif, compression_level=0)
+            img_thermal.save(dest_path, compress_level=1, **options)
+    return img_thermal
 
 
 def resize_and_pad(img, target_size):
@@ -2024,7 +1988,7 @@ def process_th_image_with_zoom(
 def insert_th_in_rgb_fast(img_obj, ir_path, dest_path, drone_model, extension):
     # Read RGB and IR images
     cv_rgb = read_rgb_for_processing(img_obj)
-    cv_ir = cv_read_all_path(ir_path)
+    cv_ir = ir_path if isinstance(ir_path, np.ndarray) else cv_read_all_path(ir_path)
 
     h_rgb, w_rgb = cv_rgb.shape[:2]
     h_ir, w_ir = cv_ir.shape[:2]
@@ -2074,6 +2038,8 @@ def insert_th_in_rgb_fast(img_obj, ir_path, dest_path, drone_model, extension):
 
     # Replace region in RGB image
     cv_rgb[y1:y2, x1:x2] = cv_ir_resized
+    if dest_path is None:
+        return cv_rgb
 
     # Create and apply mask
     mask = np.zeros((cv_rgb.shape[0], cv_rgb.shape[1]), dtype=np.uint8)

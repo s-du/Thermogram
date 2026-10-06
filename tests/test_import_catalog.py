@@ -874,6 +874,8 @@ class ImportUiTests(unittest.TestCase):
         with patch.object(ProcessedIm, 'ensure_data_loaded', side_effect=ValueError('SDK rejected capture')), \
              patch('main.QMessageBox.warning') as warning:
             window.comboBox_img.setCurrentIndex(1)
+            window._navigation_jobs.pool.waitForDone(2000)
+            self.app.processEvents()
         warning.assert_called_once()
         self.assertEqual(window.active_image, 0)
         self.assertIs(window.work_image, window.images[0])

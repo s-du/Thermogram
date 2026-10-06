@@ -3785,7 +3785,7 @@ class Meas3dDialog_simple(QtWidgets.QDialog):
         self.ax.view_init(elev=70, azim=-45, roll=0)
         self.ax.set_zlabel(f'Temperature [{suffix}]')
 
-        self.data = rect_annot.data_roi
+        self.data = rect_annot.data_roi * 1.8 + 32 if temp_unit == 'F' else rect_annot.data_roi
         self.highlights = rect_annot.compute_highlights(temp_unit=temp_unit)
 
         # add table model for data
@@ -3816,8 +3816,8 @@ class Meas3dDialog_simple(QtWidgets.QDialog):
             fill = float(np.nanmean(finite)) if finite.size else 0.0
             self.data = np.nan_to_num(self.data, nan=fill, posinf=fill, neginf=fill)
 
-        # Step 1: Resize data if any dimension is greater than 100
-        max_dim = 100  # Set the maximum dimension size
+        # Bound the plotted mesh independently of native measurement data.
+        max_dim = 48  # Bound 3D polygons; exact measurement data/statistics stay untouched.
 
         # Determine the resize factor based on the larger scaling required
         if self.data.shape[0] > max_dim or self.data.shape[1] > max_dim:
@@ -3832,8 +3832,10 @@ class Meas3dDialog_simple(QtWidgets.QDialog):
         else:
             custom_cmap = cm.get_cmap(colormap, n_colors)
 
-        custom_cmap.set_over(col_high)
-        custom_cmap.set_under(col_low)
+        if col_high != 'c':
+            custom_cmap.set_over(col_high)
+        if col_low != 'c':
+            custom_cmap.set_under(col_low)
 
         # Step 3: Create meshgrid for plotting
         xx, yy = np.mgrid[0:self.data.shape[0], 0:self.data.shape[1]]
@@ -3893,7 +3895,7 @@ class Meas3dDialog(QtWidgets.QDialog):
         self.ax.view_init(elev=70, azim=-45, roll=0)
         self.ax.set_zlabel(f'Temperature [{suffix}]')
 
-        self.data = rect_annot.data_roi
+        self.data = rect_annot.data_roi * 1.8 + 32 if temp_unit == 'F' else rect_annot.data_roi
         self.highlights = rect_annot.compute_highlights(temp_unit=temp_unit)
 
         # create dualviewer
@@ -3928,8 +3930,8 @@ class Meas3dDialog(QtWidgets.QDialog):
             fill = float(np.nanmean(finite)) if finite.size else 0.0
             self.data = np.nan_to_num(self.data, nan=fill, posinf=fill, neginf=fill)
 
-        # Step 1: Resize data if any dimension is greater than 100
-        max_dim = 100  # Set the maximum dimension size
+        # Bound the plotted mesh independently of native measurement data.
+        max_dim = 48  # Bound interactive 3D polygons, not measurement precision.
 
         # Determine the resize factor based on the larger scaling required
         if self.data.shape[0] > max_dim or self.data.shape[1] > max_dim:
@@ -3944,8 +3946,10 @@ class Meas3dDialog(QtWidgets.QDialog):
         else:
             custom_cmap = cm.get_cmap(colormap, n_colors)
 
-        custom_cmap.set_over(col_high)
-        custom_cmap.set_under(col_low)
+        if col_high != 'c':
+            custom_cmap.set_over(col_high)
+        if col_low != 'c':
+            custom_cmap.set_under(col_low)
 
         # Step 3: Create meshgrid for plotting
         xx, yy = np.mgrid[0:self.data.shape[0], 0:self.data.shape[1]]

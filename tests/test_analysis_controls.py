@@ -3,7 +3,8 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from contextlib import ExitStack
+from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 logger = types.ModuleType('utils.logger')
@@ -21,6 +22,7 @@ from main import DroneIrWindow, LINE_MEAS_NAME, POINT_MEAS_NAME, POLYLINE_MEAS_N
 from tools.core import LineMeas, OrthoProcessedIm, PointMeas, RectMeas
 from utils.annotations import measurement_items
 from test_polyline_measurements import QtTests, SAMPLE, make_measurement
+import tools as tools_package
 
 
 class AnalysisControlTests(QtTests):
@@ -340,6 +342,40 @@ class AnalysisControlTests(QtTests):
         self.assertIsNone(draft.scene())
         self.assertEqual(self.window.label_status.text(), 'Waiting for tool selection')
         self.assertTrue(self.window.actionHand_selector.isChecked())
+
+    def test_all_dialog_toolbar_actions_accept_qt_checked_signal_without_forwarding_it(self):
+        # Keep the actual connected wrappers and tool bodies; replace only the
+        # external viewers/dialogs so this exercises real QAction dispatch.
+        fake_3d = types.ModuleType('tools.thermal_3d_refactored')
+        fake_3d.run_viz_app = Mock()
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+            self.window.custom_images_folder = folder
+            self.window.has_rgb = True
+            stack.enter_context(patch.dict(sys.modules, {'tools.thermal_3d_refactored': fake_3d}))
+            stack.enter_context(patch.object(tools_package, 'thermal_3d_refactored', fake_3d, create=True))
+            stack.enter_context(patch.object(self.window, '_ensure_current_preview_file', return_value=SAMPLE))
+            stack.enter_context(patch('main.tt.full_rgb_crop_path', return_value=SAMPLE))
+            cases = [(self.window.action3D_temperature, fake_3d.run_viz_app)]
+            for action, target in (
+                (self.window.actionCompose, 'main.dia.ImageFusionDialog'),
+                (self.window.actionCreate_edge_mix, 'edge_fusion_dialog.EdgeFusionDialog'),
+                (self.window.actionFind_maxima, 'main.dia.HotSpotDialog'),
+                (self.window.actionDetect_object, 'main.dia.DetectionDialog'),
+                (self.window.actionAnalytics, 'main.AnalyticsDialog'),
+            ):
+                factory = stack.enter_context(patch(target))
+                factory.return_value.exec.return_value = 0
+                cases.append((action, factory))
+            for action, dependency in cases:
+                with self.subTest(action=action.objectName()):
+                    action.setEnabled(True)
+                    action.trigger()
+                    # Also exercise the checked variant of triggered(bool).
+                    action.triggered.emit(True)
+                    self.assertEqual(dependency.call_count, 2)
+                    self.assertEqual(self.qt_errors, [])
+                    self.assertEqual(self.window.label_status.text(), 'Waiting for tool selection')
+                    self.assertTrue(self.window.actionHand_selector.isChecked())
 
     def test_rebuild_reuses_model_and_connections_without_duplicates(self):
         point, *_ = self.add_examples()

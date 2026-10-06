@@ -570,6 +570,8 @@ def scan_sources(sources, recursive=True, cancelled=lambda: False, progress=lamb
 def build_processed_images(captures, crop_folder, correct_rgb=False, cancelled=lambda: False):
     """One lightweight image per selected capture; calibrations shared per model."""
     from tools.core import CameraUndistorter, DroneModel, ProcessedIm
+    from tools.processing_cache import ProcessingCache
+    cache = ProcessingCache()
     models, undistorters, images = {}, {}, []
     for capture in captures:
         if cancelled():
@@ -580,11 +582,14 @@ def build_processed_images(captures, crop_folder, correct_rgb=False, cancelled=l
         if model_name not in models:
             models[model_name] = DroneModel(model_name)
             undistorters[model_name] = CameraUndistorter(models[model_name].ir_xml_path)
+            undistorters[model_name].processing_cache = cache
+            models[model_name].rgb_undistorder.processing_cache = cache
         # Capture-path hashes prevent collisions between flights/subfolders.
         key = hashlib.sha256(capture.path.encode('utf-8')).hexdigest()[:12]
         crop_path = str(Path(crop_folder, f'{Path(capture.path).stem}_{key}_crop.JPG')) if capture.rgb else ''
         image = ProcessedIm(capture.path, crop_path, capture.rgb_path, undistorters[model_name],
-                            models[model_name], delayed_compute=True, correct_rgb_distortion=correct_rgb)
+                            models[model_name], delayed_compute=True, correct_rgb_distortion=correct_rgb,
+                            processing_cache=cache)
         reference = getattr(models[model_name], 'alignment_reference_size', None)
         if capture.rgb and reference:
             image.x_offset *= capture.rgb.size[0] / reference[0]

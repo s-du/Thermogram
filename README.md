@@ -157,6 +157,35 @@ derivatives for IR-only captures, and disambiguates duplicate filenames from
 different flights. Only the first selected thermal image is validated at import;
 the others are SDK-loaded when needed. Batch export uses bounded worker buffers
 instead of retaining raw arrays for every unvisited picture.
+
+### Processing cache and responsiveness
+
+Normal viewing, RGB crops and rectangle measurements are RAM-first. Each imported
+project shares a thread-safe **512 MiB LRU cache** for native thermal data, lens
+remapping tables, RGB previews/native crops and rendered IR images. Keys include
+source size/modification time, calibration, radiometric settings and alignment;
+editing those settings cannot reuse an incompatible crop or temperature raster.
+The active image and stored annotation data are separate from this cache budget.
+Previous images release their raw references when navigating; evicted entries
+are regenerated on demand, without losing measurements, styles or remarks.
+
+Cold image loading/rendering runs outside the GUI thread. Rapid navigation keeps
+only the newest pending request, and the next thermal raster is prefetched (not
+an entire dataset of large RGB images). Rectangle statistics use exact native
+thermal pixels immediately; full-resolution RGB areas load in the background.
+The interactive 3D surface uses at most 48×48 display samples, while statistics,
+Analytics, temperature distributions and measurement exports keep all samples.
+
+The DJI SDK's necessary RAW output uses a unique private system-temp directory,
+not the original-photo directory. Path-only features (reports, custom overlay,
+minima/maxima and polyline viewers) receive lossless files only on demand in a
+private session cache, with a 1 GiB disk budget and atomic publication. Session
+cache files are removed on project reset/window close; custom compositions and
+explicit user exports are kept outside the disposable cache. Original photos and
+pre-existing files are never removed. A future project file should serialize
+sources, processing/alignment settings, annotation geometry/data and custom
+assets—not transient cache paths; save/load project files are not implemented yet.
+
 The Pictures dock displays model/resolution below thumbnails
 and has a collapsible **Summary** pane for capture time, source dimensions, GPS,
 altitude and aircraft serial when recorded. Capture times are taken from metadata
