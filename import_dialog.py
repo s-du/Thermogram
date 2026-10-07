@@ -15,7 +15,7 @@ from PyQt6.QtWidgets import (
 from tools.import_catalog import (ImportSources, build_processed_images, dimensions_text,
                                   image_summary_rows, scan_folder, scan_sources)
 from utils.picture_navigation import PictureListModel, ThumbnailDelegate, ThumbnailGridView, ThumbnailWorker
-from utils.ui import ImageGraphicsView
+from utils.ui import ImageGraphicsView, InfoTipButton
 import resources as res
 
 
@@ -38,30 +38,40 @@ class ImportSourceDialog(QDialog):
     def __init__(self, parent=None, *, initial_sources=None):
         super().__init__(parent)
         self.setWindowTitle('Import pictures · Choose your folder layout')
-        self.resize(730, 580)
+        self.resize(730, 440)
         layout = QVBoxLayout(self)
         title = QLabel('How are your pictures stored?')
         font = title.font()
         font.setBold(True)
         title.setFont(font)
-        layout.addWidget(title)
-        self.original = QRadioButton('Original DJI layout · pictures kept together, filenames unchanged')
+        heading = QHBoxLayout()
+        heading.addWidget(title)
+        heading.addStretch()
+        self.import_info = InfoTipButton(
+            'Scan first, then review thumbnails and choose the captures to import.\n'
+            'Original pictures are not moved, renamed or modified.', self, name='About importing pictures')
+        heading.addWidget(self.import_info)
+        layout.addLayout(heading)
+        self.original = QRadioButton('Original DJI layout · filenames unchanged')
         self.organized = QRadioButton('Organized data · separate IR / RGB / Zoom folders')
         self.modes = QButtonGroup(self)
         self.modes.addButton(self.original, 0)
         self.modes.addButton(self.organized, 1)
-        layout.addWidget(self.original)
-        original_hint = QLabel('Choose the folder copied from the drone or SD card. '
-                              'Keep IR, wide and zoom companions together within each flight folder; '
-                              'subfolders may contain different flights.')
-        original_hint.setWordWrap(True)
-        layout.addWidget(original_hint)
-        layout.addWidget(self.organized)
-        organized_hint = QLabel('Choose the source folders if you have moved pictures into separate directories '
-                               '(for example IR and RGB). Renamed pictures can also be matched using capture metadata, '
-                               'but ambiguous matches are never guessed.')
-        organized_hint.setWordWrap(True)
-        layout.addWidget(organized_hint)
+        for radio, text, name in (
+            (self.original, 'Choose the folder copied from the drone or SD card. '
+             'Keep IR, wide and zoom companions together within each flight folder. '
+             'Subfolders may contain different flights.', 'Original DJI layout information'),
+            (self.organized, 'Choose separate source folders if you have organized pictures, for example into IR and RGB. '
+             'Renamed pictures can be matched using capture metadata; ambiguous matches are never guessed.\n'
+             'Zoom pictures in the RGB folder are detected automatically from _Z suffixes. '
+             'Only choose a separate zoom folder if you moved them elsewhere.', 'Organized data information'),
+        ):
+            row = QHBoxLayout()
+            row.addWidget(radio)
+            row.addWidget(InfoTipButton(text, self, name=name))
+            row.addStretch()
+            radio.setToolTip(text)
+            layout.addLayout(row)
         self.pages = _SourcePages()
         layout.addWidget(self.pages)
         original_page, organized_page = QWidget(), QWidget()
@@ -75,24 +85,37 @@ class ImportSourceDialog(QDialog):
         self.include_rgb.setChecked(True)
         organized_layout.addWidget(self.include_rgb)
         self.rgb_folder = self._folder_field(organized_layout, 'RGB folder')
-        rgb_hint = QLabel('Zoom pictures in the RGB folder are detected automatically from _Z suffixes.')
-        rgb_hint.setWordWrap(True)
-        organized_layout.addWidget(rgb_hint)
+        self.include_rgb.setToolTip('Optional: leave unchecked to import thermal pictures only. '
+                                   'Zoom pictures in this folder are detected automatically from _Z suffixes.')
         self.include_zoom = QCheckBox('Zoom pictures are in another folder (optional)')
         organized_layout.addWidget(self.include_zoom)
         self.zoom_folder = self._folder_field(organized_layout, 'Zoom folder')
+        self.recursive = QCheckBox('Include subfolders')
+        self.recursive.setChecked(bool(initial_sources and initial_sources.include_subfolders))
+        subfolder_help = ('Off by default: scan only the selected folder(s). Enable to scan their subfolders too. '
+                          'Copies in other folders are separate files and can appear as unmatched cards. '
+                          'Generated Thermogram project folders are always excluded. '
+                          'You can change this option again in review.')
+        self.recursive.setToolTip(subfolder_help)
+        scan_row = QHBoxLayout()
+        scan_row.addWidget(self.recursive)
+        scan_row.addWidget(InfoTipButton(subfolder_help, self, name='Subfolder scanning information'))
+        scan_row.addStretch()
+        layout.addLayout(scan_row)
         self.error_label = QLabel()
         self.error_label.setWordWrap(True)
         layout.addWidget(self.error_label)
         self.project_hint = QLabel()
-        self.project_hint.setWordWrap(True)
+        self.project_hint.setWordWrap(False)
         self.project_hint.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.project_hint)
+        outputs_row = QHBoxLayout()
+        outputs_row.addWidget(self.project_hint)
+        self.outputs_info = InfoTipButton('Choose source folders to see where project outputs will be stored.',
+                                         self, name='Project output location information')
+        outputs_row.addWidget(self.outputs_info)
+        outputs_row.addStretch()
+        layout.addLayout(outputs_row)
         layout.addStretch()
-        hint = QLabel('Next: review thumbnails and choose the captures to import. '
-                      'Original pictures are not moved, renamed or modified.')
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Scan and review →')
         self.buttons.accepted.connect(self.accept)
@@ -142,10 +165,11 @@ class ImportSourceDialog(QDialog):
 
     def sources(self):
         if self.original.isChecked():
-            return ImportSources(folder=self.folder.text().strip())
+            return ImportSources(folder=self.folder.text().strip(), include_subfolders=self.recursive.isChecked())
         return ImportSources('organized', ir_folder=self.ir_folder.text().strip(),
             rgb_folder=self.rgb_folder.text().strip() if self.include_rgb.isChecked() else '',
-            zoom_folder=self.zoom_folder.text().strip() if self.include_zoom.isChecked() else '')
+            zoom_folder=self.zoom_folder.text().strip() if self.include_zoom.isChecked() else '',
+            include_subfolders=self.recursive.isChecked())
 
     def _update_fields(self, *_):
         organized = self.organized.isChecked()
@@ -153,7 +177,7 @@ class ImportSourceDialog(QDialog):
         if organized != getattr(self, '_organized_layout', None):
             self._organized_layout = organized
             self.pages.updateGeometry()
-            self.resize(self.width(), 580 if organized else 430)
+            self.resize(self.width(), 440 if organized else 290)
         self.rgb_folder.folder_widget.setEnabled(self.include_rgb.isChecked())
         self.zoom_folder.folder_widget.setEnabled(self.include_zoom.isChecked())
         self.error_label.clear()
@@ -163,8 +187,13 @@ class ImportSourceDialog(QDialog):
             complete = complete and (not self.include_rgb.isChecked() or bool(sources.rgb_folder))
             complete = complete and (not self.include_zoom.isChecked() or bool(sources.zoom_folder))
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(complete)
-        self.project_hint.setText('Project outputs: a new Thermogram folder inside ' + sources.project_folder
-                                 if sources.project_folder else 'Choose your source folder(s) to continue.')
+        self.project_hint.setText('Outputs: new Thermogram folder' if sources.project_folder
+                                 else 'Choose source folders to continue.')
+        output_help = ('A new Thermogram folder will be created inside:\n' + sources.project_folder +
+                       '\nOriginal pictures are not modified.') if sources.project_folder else (
+                       'Choose source folders to see where project outputs will be stored.')
+        self.outputs_info.set_info_text(output_help)
+        self.project_hint.setToolTip(self.outputs_info.toolTip())
 
     def accept(self):
         sources = self.sources()
@@ -398,7 +427,17 @@ class FolderImportDialog(QDialog):
         font = title.font()
         font.setBold(True)
         title.setFont(font)
-        layout.addWidget(title)
+        heading = QHBoxLayout()
+        heading.addWidget(title)
+        heading.addStretch()
+        self.review_info = InfoTipButton(
+            'One card is one thermal capture with its matched companion files.\n'
+            'Check cards to import. Ctrl/Shift or drag selects multiple cards; Space toggles the selection.\n'
+            'RGB/zoom-only and unsupported files are shown but cannot form a thermal project.\n'
+            'Scanning reads photo headers and thumbnails only; thermal processing begins after import.',
+            self, name='Capture selection information')
+        heading.addWidget(self.review_info)
+        layout.addLayout(heading)
         self.folder_label = QLabel('\n'.join(f'{role or "DJI"}: {path}' for role, path in sources.roots)
                                   if sources else str(folder))
         self.folder_label.setWordWrap(True)
@@ -411,21 +450,34 @@ class FolderImportDialog(QDialog):
         controls.addWidget(self.change_sources)
         controls.addWidget(QLabel('Group by'))
         self.group_by = QComboBox()
-        self.group_by.addItems(['Drone model', 'Capture date'])
+        self.group_by.addItems(['Drone model', 'Capture date', 'Folder'])
+        self.group_by.setToolTip('Folder grouping uses the thermal file’s folder for matched stacks. '
+                                 'Unmatched cards use their own folder; organized sources include IR/RGB/Zoom labels.')
         controls.addWidget(self.group_by)
         self.search = QLineEdit()
-        self.search.setPlaceholderText('Filter by filename, camera model, date, or resolution…')
+        self.search.setPlaceholderText('Filter by filename, folder, camera model, date, or resolution…')
         controls.addWidget(self.search, 1)
         self.recursive = QCheckBox('Include subfolders')
-        self.recursive.setChecked(True)
+        self.recursive.setChecked(bool(sources and sources.include_subfolders))
+        self.recursive.setToolTip('Include subfolders of the selected source folder(s). '
+                                 'Changing this option rescans the files; existing inclusion choices are reset.')
         controls.addWidget(self.recursive)
         layout.addLayout(controls)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         layout.addWidget(self.progress)
-        self.status = QLabel('Scanning photo headers… No thermal processing yet.')
-        self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        self.status = QLabel('Scanning photo headers…')
+        self.status.setWordWrap(False)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.status)
+        self.pairing_help = ('Pairing uses the shared capture number, not the per-camera filename timestamp. '
+                             'M2EA can use consecutive RGB → IR counters. '
+                             'Matches are checked against camera metadata, never guessed from file order.')
+        self.pairing_info = InfoTipButton(self.pairing_help, self, name='File matching information')
+        self.status.setToolTip(self.pairing_info.toolTip())
+        status_row.addWidget(self.pairing_info)
+        status_row.addStretch()
+        layout.addLayout(status_row)
         split = QSplitter()
         self.groups = QListWidget()
         self.groups.setMinimumWidth(165)
@@ -462,14 +514,16 @@ class FolderImportDialog(QDialog):
         self.count = QLabel('0 selected')
         selection.addWidget(self.count)
         layout.addLayout(selection)
-        self.rgb_correction = QCheckBox('Correct RGB lens deformations (keeps source dimensions)')
-        self.rgb_correction.setToolTip('Uses each camera’s own calibration. Original files are not modified.')
-        layout.addWidget(self.rgb_correction)
-        hint = QLabel('One card = one thermal capture with its matched companion files. '
-                      'Check cards to import; Ctrl/Shift or drag to select; Space toggles the selection. '
-                      'RGB/zoom-only and unsupported files are shown but cannot form a thermal project.')
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
+        self.rgb_correction = QCheckBox('Correct RGB lens distortion')
+        self.rgb_correction.setChecked(False)
+        correction_help = ('Uses each camera’s own calibration and keeps source dimensions. '
+                           'Off by default for every camera. Original files are not modified.')
+        self.rgb_correction.setToolTip(correction_help)
+        correction_row = QHBoxLayout()
+        correction_row.addWidget(self.rgb_correction)
+        correction_row.addWidget(InfoTipButton(correction_help, self, name='RGB correction information'))
+        correction_row.addStretch()
+        layout.addLayout(correction_row)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Import selected captures')
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
@@ -506,7 +560,7 @@ class FolderImportDialog(QDialog):
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(False)
         self.progress.show()
         self.progress.setRange(0, 0)
-        self.status.setText('Scanning photo headers… No thermal processing yet.')
+        self.status.setText('Scanning photo headers…')
         self._update_selection()
         worker = FolderScanWorker(self.folder, self.recursive.isChecked(), self._generation, self.sources)
         self._worker = worker
@@ -530,12 +584,13 @@ class FolderImportDialog(QDialog):
         supported = len(self.model.checked_paths)
         models = {capture.model for capture in result.captures if capture.importable}
         self.status.setText(f'{result.file_count:,} JPEG files · {supported:,} thermal captures · '
-                            f'{len(models)} camera models · {len(result.captures) - supported:,} non-importable cards. '
-                            'Pairing uses the shared capture number (not the per-camera filename timestamp), '
-                            'or consecutive RGB→IR counters for M2EA, checked against camera metadata—not file order.' +
-                            (f' {result.ignored_count:,} non-JPEG files skipped.' if result.ignored_count else ''))
+                            f'{len(models)} camera models · {len(result.captures) - supported:,} non-importable cards')
+        self.pairing_info.set_info_text(self.pairing_help +
+            (f'\n{result.ignored_count:,} non-JPEG files skipped.' if result.ignored_count else ''))
+        self.status.setToolTip(self.pairing_info.toolTip())
         self.rgb_correction.setEnabled(any(capture.rgb and capture.importable for capture in result.captures))
-        self.rgb_correction.setChecked(any(capture.model == 'M5T' and capture.rgb for capture in result.captures))
+        # Correction is opt-in for every model. Do not overwrite an explicit
+        # user choice when the folder is rescanned or the grouping changes.
         self._populate_groups()
         self._update_selection()
 
@@ -549,7 +604,14 @@ class FolderImportDialog(QDialog):
         self.reject()
 
     def _group_value(self, capture):
-        return capture.model if self.group_by.currentIndex() == 0 else capture.date
+        if self.group_by.currentIndex() == 0:
+            return capture.model
+        if self.group_by.currentIndex() == 1:
+            return capture.date
+        # Relative paths keep flight folders with repeated filenames separate.
+        # Organized scans prefix IR/RGB/Zoom to identify each selected root.
+        folder = Path(capture.primary.relative_path or Path(capture.path).name).parent.as_posix()
+        return '.' if folder == '.' else f'./{folder}'
 
     def _populate_groups(self, *_):
         if self.catalog is None:
@@ -564,8 +626,12 @@ class FolderImportDialog(QDialog):
                 self._group_paths[self._group_value(capture)].add(capture.path)
                 self._all_paths.add(capture.path)
         for value, count in [('All captures', len(self.catalog.captures)), *sorted(counts.items())]:
-            item = QListWidgetItem(f'{value}  ({count})')
+            label = value
+            if self.group_by.currentIndex() == 2 and value != 'All captures':
+                label = 'Selected folder' if value == '.' else value.removeprefix('./')
+            item = QListWidgetItem(f'{label}  ({count})')
             item.setData(Qt.ItemDataRole.UserRole, value)
+            item.setToolTip(label)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Checked)
             self.groups.addItem(item)
@@ -628,7 +694,7 @@ class FolderImportDialog(QDialog):
             self.details.setText('Select a capture to inspect its files and metadata.')
             return
         capture = self.model.images[row]
-        rows = image_summary_rows(capture)
+        rows = [('Folder', str(Path(capture.path).parent)), *image_summary_rows(capture)]
         self.details.setText('<b>Capture summary</b><br><br>' + '<br>'.join(
             f'<b>{html.escape(key)}:</b> {html.escape(str(value))}' for key, value in rows if key != 'File') +
             '<br><br>' + '<br>'.join(html.escape(message) for message in (*capture.warnings, capture.primary.issue) if message))

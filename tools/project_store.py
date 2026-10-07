@@ -16,12 +16,13 @@ import zipfile
 
 import cv2
 import numpy as np
+from tools.alignment import RADIAL_LIMIT
 
 FORMAT = 'Thermogram project'
 VERSION = 1
 EXTENSION = '.tgp'
 IMAGE_FIELDS = ('colormap', 'n_colors', 'user_lim_col_low', 'user_lim_col_high', 'post_process',
-                'thermal_param', 'zoom', 'x_offset', 'y_offset', 'extend', 'correct_rgb_distortion',
+                'thermal_param', 'zoom', 'x_offset', 'y_offset', 'lens_deformation', 'extend', 'correct_rgb_distortion',
                 'dim_undis_ir', 'tmin', 'tmax', 'tmin_shown', 'tmax_shown', 'include_in_report',
                 'remarks', 'measurement_category_visibility', 'source_metadata', 'nb_custom_imgs',
                 'nb_meas_point', 'nb_meas_line', 'nb_meas_polyline', 'nb_meas_rect', 'nb_meas_polygon')
@@ -32,7 +33,7 @@ ANNOTATION_FIELDS = ('name', 'visible', 'temp', 'tmin', 'tmax', 'tmean', 'tstd',
                      'total_length', 'vertex_count')
 ANNOTATION_ARRAYS = ('data_roi', 'sample_points', 'sample_distances', 'vertex_indices', 'raw_vertices',
                      'vertex_distances', 'local_maxima', 'local_minima', 'region_mask')
-CAMERA_FIELDS = ('name', 'zoom', 'x_offset', 'y_offset', 'extend', 'dim_undis_ir', 'aspect_factor',
+CAMERA_FIELDS = ('name', 'zoom', 'x_offset', 'y_offset', 'lens_deformation', 'extend', 'dim_undis_ir', 'aspect_factor',
                  'alignment_reference_size', 'K_ir', 'd_ir')
 MAX_MEMBER = 2 * 1024 ** 3
 MAX_TOTAL = 8 * 1024 ** 3
@@ -118,6 +119,9 @@ def snapshot_images(images, destination, session=None):
     snapshot = ProjectSnapshot({'format': FORMAT, 'version': VERSION,
                                 'session': json_value(session or {}), 'cameras': {}, 'images': []})
     for number, image in enumerate(images):
+        if getattr(image, '_measurement_data_dirty', False):
+            from tools.measurement_refresh import refresh_measurement_data
+            refresh_measurement_data(image)
         prefix = f'assets/image-{number}'
         ortho = bool(getattr(image, 'is_ortho', False))
         sources = {'thermal': None if ortho else path_reference(image.path, destination),
@@ -240,6 +244,12 @@ def _validate_manifest(manifest):
                     or not isinstance(zoom, (int, float)) or not .01 <= zoom <= 100):
                 raise ValueError('Invalid saved viewer position')
     from tools import thermal_tools as tt
+    for camera in manifest['cameras'].values():
+        if not isinstance(camera, dict):
+            raise ValueError('Invalid camera settings')
+        lens = camera.get('lens_deformation', 0.)
+        if type(lens) not in (int, float) or not math.isfinite(lens) or abs(lens) > RADIAL_LIMIT:
+            raise ValueError('Invalid camera lens deformation')
     for image in images:
         if not isinstance(image, dict) or not isinstance(image.get('state'), dict) or not isinstance(image.get('sources'), dict):
             raise ValueError('Invalid picture settings')
@@ -267,9 +277,10 @@ def _validate_manifest(manifest):
         for key in ('annotations', 'custom'):
             if not isinstance(image.get(key, []), list):
                 raise ValueError('Invalid picture work data')
-        for name in ('zoom', 'x_offset', 'y_offset'):
+        for name in ('zoom', 'x_offset', 'y_offset', 'lens_deformation'):
             value = state.get(name, 1. if name == 'zoom' else 0.)
-            if not isinstance(value, (int, float)) or not math.isfinite(value) or (name == 'zoom' and value <= 0):
+            if (type(value) not in (int, float) or not math.isfinite(value) or (name == 'zoom' and value <= 0)
+                    or name == 'lens_deformation' and abs(value) > RADIAL_LIMIT):
                 raise ValueError('Invalid alignment parameters')
         for role in ('thermal', 'rgb', 'zoom'):
             refs = image['sources'].get(role, [] if role == 'zoom' else None)
@@ -436,6 +447,7 @@ def prepare_images(contents, project_path, overrides=None, cancelled=lambda: Fal
         cameras, result = {}, []
         for name, state in contents.manifest['cameras'].items():
             model = SimpleNamespace(**{key: state[key] for key in CAMERA_FIELDS if key in state})
+            model.lens_deformation = state.get('lens_deformation', 0.0)
             model.ir_xml_path, model.rgb_xml_path = contents.assets[state['ir_xml']], contents.assets[state['rgb_xml']]
             model.rgb_undistorder = CameraUndistorter(model.rgb_xml_path)
             ir = CameraUndistorter(model.ir_xml_path)
@@ -528,9 +540,11 @@ def restore_annotations(image, entry, arrays):
 
 
 def ensure_annotation_items(image, temp_unit='C'):
-    if not getattr(image, '_project_items_pending', False):
+    if not (getattr(image, '_project_items_pending', False) or
+            getattr(image, '_measurement_items_dirty', False)):
         return
     for field_name in ANNOTATIONS.values():
         for annotation in getattr(image, field_name, []):
             annotation.create_items(temp_unit=temp_unit)
     image._project_items_pending = False
+    image._measurement_items_dirty = False

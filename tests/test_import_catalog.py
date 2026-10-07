@@ -317,7 +317,7 @@ class CatalogTests(unittest.TestCase):
             self.assertTrue(all(item.stack_tag == 'IR + RGB' for item in result.captures))
             for path in root.glob('*.JPG'):
                 path.rename((ir if path.stem.endswith('_T') else rgb) / path.name)
-            self.assertEqual(len(scan_folder(root).captures), 4)
+            self.assertEqual(len(scan_folder(root, recursive=True).captures), 4)
             sources = ImportSources('organized', ir_folder=str(ir), rgb_folder=str(rgb))
             result = scan_sources(sources)
             self.assertEqual(len(result.captures), 2)
@@ -355,7 +355,7 @@ class CatalogTests(unittest.TestCase):
             write_photo(ir / 'DJI_20261001123456_0001_T.JPG')
             write_photo(rgb / 'DJI_20261001123457_0001_V.JPG', size=(400, 300))
             write_photo(zoom / 'DJI_20261001123457_0001_Z.JPG', size=(400, 300))
-            self.assertEqual(len(scan_folder(root).captures), 3)
+            self.assertEqual(len(scan_folder(root, recursive=True).captures), 3)
             sources = ImportSources('organized', ir_folder=str(ir), rgb_folder=str(rgb), zoom_folder=str(zoom))
             result = scan_sources(sources)
             self.assertEqual(result.file_count, 3)
@@ -500,12 +500,50 @@ class CatalogTests(unittest.TestCase):
             write_photo(root / 'flight/DJI_0001_T.JPG', model='M5TS', size=(1280, 1024))
             write_photo(root / 'Thermogram_1/DJI_0002_T.JPG')
             (root / 'broken.jpg').touch()
-            result = scan_folder(folder)
+            result = scan_folder(folder, recursive=True)
             self.assertEqual(result.file_count, 2)
             self.assertEqual(sum(item.importable for item in result.captures), 1)
             self.assertTrue(any(item.primary.issue for item in result.captures))
             self.assertEqual(scan_folder(folder, recursive=False).file_count, 1)
             self.assertIsNone(scan_folder(folder, cancelled=lambda: True))
+
+    def test_subfolder_rgb_copy_is_excluded_by_default_and_never_reuses_matched_path(self):
+        with tempfile.TemporaryDirectory(dir=RUNTIME) as folder:
+            root = Path(folder)
+            (root / 'copies').mkdir()
+            write_photo(root / 'DJI_20261001123456_0001_T.JPG')
+            write_photo(root / 'DJI_20261001123456_0001_W.JPG', size=(400, 300))
+            write_photo(root / 'copies/DJI_20261001123456_0001_W.JPG', size=(400, 300))
+            result = scan_folder(folder)
+            self.assertEqual(result.file_count, 2)
+            self.assertEqual(len(result.captures), 1)
+            self.assertEqual(result.captures[0].stack_tag, 'IR + RGB')
+            nested = scan_sources(ImportSources(folder=folder, include_subfolders=True))
+            self.assertEqual(nested.file_count, 3)
+            self.assertEqual(len(nested.captures), 2)
+            paths = [file.path for capture in nested.captures for file in capture.files]
+            self.assertEqual(len(paths), len(set(paths)))
+            unmatched = next(capture for capture in nested.captures if not capture.ir)
+            self.assertEqual(Path(unmatched.path).parent.name, 'copies')
+            self.assertEqual(scan_sources(ImportSources(folder=folder, include_subfolders=True),
+                                          recursive=False).file_count, 2)
+
+    def test_organized_subfolders_are_opt_in_for_each_selected_root(self):
+        with tempfile.TemporaryDirectory(dir=RUNTIME) as folder:
+            root = Path(folder)
+            for role in ('IR', 'RGB'):
+                (root / role / 'flight2').mkdir(parents=True)
+                suffix, size = ('T', (640, 512)) if role == 'IR' else ('W', (400, 300))
+                write_photo(root / role / f'DJI_0001_{suffix}.JPG', size=size)
+                write_photo(root / role / 'flight2' / f'DJI_0002_{suffix}.JPG', size=size)
+            sources = ImportSources('organized', ir_folder=str(root / 'IR'), rgb_folder=str(root / 'RGB'))
+            self.assertEqual(scan_sources(sources).file_count, 2)
+            recursive = ImportSources('organized', ir_folder=sources.ir_folder, rgb_folder=sources.rgb_folder,
+                                      include_subfolders=True)
+            result = scan_sources(recursive)
+            self.assertEqual(result.file_count, 4)
+            self.assertEqual(len(result.captures), 2)
+            self.assertTrue(all(item.stack_tag == 'IR + RGB' for item in result.captures))
 
     def test_unsupported_model_and_dimensions_cannot_be_imported(self):
         with tempfile.TemporaryDirectory(dir=RUNTIME) as folder:
@@ -603,6 +641,75 @@ class ImportUiTests(unittest.TestCase):
         self.dialog.accept()
         self.assertEqual(self.dialog.selected_captures(), [self.captures[0]])
 
+    def test_source_and_review_subfolder_options_are_explicit_and_carried_to_scanner(self):
+        source = ImportSourceDialog()
+        self.addCleanup(source.close)
+        source.folder.setText('photos')
+        self.assertFalse(source.recursive.isChecked())
+        self.assertFalse(source.sources().include_subfolders)
+        source.recursive.setChecked(True)
+        chosen = source.sources()
+        self.assertTrue(chosen.include_subfolders)
+        source.organized.setChecked(True)
+        self.assertTrue(source.sources().include_subfolders)
+        restored = ImportSourceDialog(initial_sources=chosen)
+        self.addCleanup(restored.close)
+        self.assertTrue(restored.recursive.isChecked())
+        review = FolderImportDialog('photos', sources=chosen, scan_result=ScanResult('photos', self.captures, 4))
+        self.addCleanup(review.close)
+        self.assertTrue(review.recursive.isChecked())
+        self.assertFalse(self.dialog.recursive.isChecked())
+        with patch('import_dialog.QThreadPool.globalInstance') as pool:
+            review.recursive.setChecked(False)
+        worker = pool.return_value.start.call_args.args[0]
+        self.assertFalse(worker.recursive)
+        self.assertEqual(worker.generation, 1)
+        review._scan_ready(0, ScanResult('stale'))
+        self.assertIsNone(review.catalog)
+
+    def test_group_by_folder_distinguishes_duplicate_names_and_keeps_inclusion_choices(self):
+        root = capture('photos/DJI_0001_T.JPG')
+        flight = capture('photos/flight/DJI_0001_T.JPG')
+        flight.ir.relative_path = 'flight/DJI_0001_T.JPG'
+        flight.rgb.relative_path = 'flight/DJI_0001_W.JPG'
+        copy_card = ImportCapture(rgb=photo('photos/copies/DJI_0001_W.JPG', role='RGB'))
+        copy_card.rgb.relative_path = 'copies/DJI_0001_W.JPG'
+        # A real directory named All captures must not collide with the all-groups item.
+        reserved = capture('photos/All captures/DJI_0002_T.JPG')
+        reserved.ir.relative_path = 'All captures/DJI_0002_T.JPG'
+        review = FolderImportDialog('photos', scan_result=ScanResult('photos', [root, flight, copy_card, reserved], 7))
+        self.addCleanup(review.close)
+        review.group_by.setCurrentIndex(review.group_by.findText('Folder'))
+        keys = {review.groups.item(i).data(Qt.ItemDataRole.UserRole): i for i in range(review.groups.count())}
+        self.assertEqual(set(keys), {'All captures', '.', './flight', './copies', './All captures'})
+        review.groups.setCurrentRow(keys['./flight'])
+        self.assertEqual(review.model.images, [flight])
+        review.groups.currentItem().setCheckState(Qt.CheckState.Unchecked)
+        self.assertEqual(review.selected_captures(), [root, reserved])
+        review.groups.setCurrentRow(keys['./copies'])
+        self.assertEqual(review.model.images, [copy_card])
+        self.assertFalse(review.groups.currentItem().checkState() == Qt.CheckState.Checked)
+        review.groups.setCurrentRow(keys['.'])
+        review._show_capture(0)
+        self.assertIn('Folder', review.details.text())
+        review.group_by.setCurrentIndex(0)
+        self.assertEqual(review.selected_captures(), [root, reserved])
+        review.search.setText('copies/')
+        self.assertEqual(review.model.images, [copy_card])
+
+    def test_organized_folder_groups_use_thermal_folder_for_stack_and_role_for_unmatched(self):
+        stack = capture('ir/flight/thermal_T.JPG')
+        stack.ir.relative_path = 'IR/flight/thermal_T.JPG'
+        stack.rgb.relative_path = 'RGB/flight/visible_W.JPG'
+        unmatched = ImportCapture(rgb=photo('rgb/flight/unmatched_W.JPG', role='RGB'))
+        unmatched.rgb.relative_path = 'RGB/flight/unmatched_W.JPG'
+        review = FolderImportDialog('ir', sources=ImportSources('organized', ir_folder='ir', rgb_folder='rgb'),
+                                    scan_result=ScanResult('ir', [stack, unmatched], 3))
+        self.addCleanup(review.close)
+        review.group_by.setCurrentIndex(2)
+        self.assertEqual(review._group_value(stack), './IR/flight')
+        self.assertEqual(review._group_value(unmatched), './RGB/flight')
+
     def test_group_checkbox_and_include_shown_do_not_modify_hidden_captures(self):
         self.dialog.search.setText('M5T')
         self.dialog.clear_shown.click()
@@ -629,8 +736,12 @@ class ImportUiTests(unittest.TestCase):
         QTest.keyClick(self.dialog.grid, Qt.Key.Key_Space)
         self.assertEqual(len(self.dialog.selected_captures()), 2)
 
-    def test_rgb_correction_is_recommended_for_m5t_wide_stacks(self):
+    def test_rgb_correction_is_opt_in_for_m5t_and_mixed_wide_stacks(self):
         self.captures[1].rgb = photo('a/DJI_0002_W.JPG', model='M5T', role='RGB')
+        self.dialog._scan_ready(0, ScanResult('a', self.captures, 5))
+        self.assertTrue(self.dialog.rgb_correction.isEnabled())
+        self.assertFalse(self.dialog.rgb_correction.isChecked())
+        self.dialog.rgb_correction.setChecked(True)
         self.dialog._scan_ready(0, ScanResult('a', self.captures, 5))
         self.assertTrue(self.dialog.rgb_correction.isChecked())
 
@@ -757,6 +868,22 @@ class ImportUiTests(unittest.TestCase):
             self.assertEqual(setup.call_args.kwargs['initial_sources'], sources)
             reset.assert_not_called()
         self.assertIs(window.images, existing)
+
+    def test_subfolder_choice_changed_in_review_is_preserved_when_returning_to_source_setup(self):
+        window = DroneIrWindow()
+        self.addCleanup(window.close)
+        source = Mock()
+        source.exec.side_effect = [QDialog.DialogCode.Accepted, QDialog.DialogCode.Rejected]
+        source.sources.return_value = ImportSources(folder='a')
+        review = self.dialog
+        with QSignalBlocker(review.recursive):
+            review.recursive.setChecked(True)
+        with patch('main.ImportSourceDialog', return_value=source) as setup, \
+             patch('main.FolderImportDialog', return_value=review), \
+             patch.object(review, 'exec', side_effect=lambda: (review._change_sources() or QDialog.DialogCode.Rejected)):
+            window.load_folder_phase1()
+        self.assertEqual(setup.call_args.kwargs['initial_sources'],
+                         ImportSources(folder='a', include_subfolders=True))
 
     def test_organized_scan_worker_uses_selected_roots_and_has_no_pixel_or_sdk_processing(self):
         sources = ImportSources('organized', ir_folder='ir', rgb_folder='rgb')

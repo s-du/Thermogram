@@ -8,13 +8,14 @@ from threading import Event
 from PyQt6.QtCore import (QByteArray, QItemSelectionModel, QObject, QPointF, QRunnable,
                           QSettings, QSignalBlocker, QThreadPool, QTimer, Qt, pyqtSignal)
 from PyQt6.QtGui import QAction, QColor, QIcon, QKeySequence
-from PyQt6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFileDialog,
+from PyQt6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
                              QLabel, QMenu, QMessageBox, QProgressDialog, QPushButton,
                              QTableWidget, QTableWidgetItem, QVBoxLayout)
 
 import resources as res
 from tools import project_store as store
 from utils.config import config
+from utils.ui import InfoTipButton
 
 CHECKBOXES = ('checkBox_edges', 'checkBox_legend', 'checkBox_keep_temp', 'checkBox_keep_palette',
               'checkBox_keep_radiometric', 'pushButton_hide_markers')
@@ -50,10 +51,16 @@ class LocateSourcesDialog(QDialog):
         self.setWindowTitle('Locate project photos')
         self.resize(860, 400)
         layout = QVBoxLayout(self)
-        label = QLabel('Some original photos have moved. Locate their folder, or browse for each file.\n'
-                       'Your current session will stay open until every source has been found.')
-        label.setWordWrap(True)
-        layout.addWidget(label)
+        heading = QHBoxLayout()
+        heading.addWidget(QLabel('Locate the missing source photos.'))
+        heading.addStretch()
+        self.sources_info = InfoTipButton(
+            'Locate the folder containing your original photos, or browse for each file. '
+            'Folder search includes subfolders; duplicate filenames require an explicit choice.\n'
+            'Your current session stays open until every source has been found.',
+            self, name='Locating source photos information')
+        heading.addWidget(self.sources_info)
+        layout.addLayout(heading)
         folder = QPushButton(QIcon(res.find('img/svg_icons/browse.svg')), 'Locate folder…')
         folder.clicked.connect(self.locate_folder)
         layout.addWidget(folder)

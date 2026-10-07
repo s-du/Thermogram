@@ -27,7 +27,7 @@ import widgets as wid
 import resources as res
 from tools import thermal_tools as tt
 from tools import ai_tools as ai
-from utils.ui import ImageGraphicsView, configure_annotation_item, make_cosmetic_pen
+from utils.ui import ImageGraphicsView, configure_annotation_item, make_cosmetic_pen, InfoTipButton
 from scipy.ndimage import maximum_filter, minimum_filter, zoom
 
 try:
@@ -1199,7 +1199,7 @@ class ImageFusionDialog(QtWidgets.QDialog):
 
 
 class AlignmentDialog(QDialog):
-    def __init__(self, img_object, temp_folder, theta=[1.1, 0, 0]):
+    def __init__(self, img_object, temp_folder, theta=None):
         super().__init__()
 
         # images to process
@@ -1231,8 +1231,9 @@ class AlignmentDialog(QDialog):
         """
 
         # Initial theta values
-        # Parameters are [zoom, y-offset, x-offset]
-        self.theta = theta
+        # Residual lens coefficient is independent of the XML calibration.
+        self.theta = list(tt.lens_alignment.alignment_theta(img_object) if theta is None else
+                          tt.lens_alignment.normalize_theta(theta, getattr(img_object, 'lens_deformation', 0.0)))
 
         # Setup UI
         self.setWindowTitle("Thermal Image Processor")
@@ -1262,6 +1263,7 @@ class AlignmentDialog(QDialog):
             {"name": "zoom", "min": 0.5, "max": 3.0, "scale": 500, "decimals": 3},
             {"name": "y-offset", "min": -100.0, "max": 100.0, "scale": 10, "decimals": 1},
             {"name": "x-offset", "min": -100.0, "max": 100.0, "scale": 10, "decimals": 1},
+            {"name": "Lens deformation", "min": -0.25, "max": 0.25, "scale": 10000, "decimals": 4},
         ]
         self._min_edits = []
         self._value_edits = []
@@ -1278,6 +1280,9 @@ class AlignmentDialog(QDialog):
 
         for i, spec in enumerate(self._param_specs):
             label = QLabel(f"{spec['name']}: {self.theta[i]}")
+            if i == 3:
+                label.setToolTip('Negative: barrel · Positive: pincushion · Zero: XML calibration only. '
+                                'Additional IR-to-RGB radial correction; temperatures are unchanged.')
             self.labels.append(label)
 
             slider = QSlider(Qt.Orientation.Horizontal)
@@ -1380,7 +1385,7 @@ class AlignmentDialog(QDialog):
         layout.addLayout(controls_layout)
 
         # Optimize button
-        self.optimize_button = QPushButton('Optimize')
+        self.optimize_button = QPushButton('Optimize with points…')
         self.optimize_button.clicked.connect(self.optimize)
         layout.addWidget(self.optimize_button)
 
@@ -1476,6 +1481,9 @@ class AlignmentDialog(QDialog):
         if min_v >= max_v:
             self._sync_param_widgets(index, update_slider=False)
             return
+        if not np.isfinite([min_v, max_v]).all() or index == 3 and (min_v < -.25 or max_v > .25):
+            self._sync_param_widgets(index, update_slider=False)
+            return
 
         min_i = self._float_to_slider(index, min_v)
         max_i = self._float_to_slider(index, max_v)
@@ -1511,8 +1519,7 @@ class AlignmentDialog(QDialog):
             self.process_images()
 
     def optimize(self):
-        # Placeholder for optimize function
-        print("Optimization started...")
+        self._open_point_to_point_matching()
 
     def convert_np_img_to_qimage(self, img):
         """Converts a numpy array image to QImage."""
@@ -2613,7 +2620,7 @@ class OrthoAlignmentDialog(QtWidgets.QDialog):
 
 
 class PointToPointAlignmentDialog(QtWidgets.QDialog):
-    """Estimate DJI RGB/IR zoom and offsets from corresponding point pairs."""
+    """Estimate zoom, offsets and optional residual radial lens deformation."""
 
     _PAIR_COLORS = [
         QColor(255, 70, 70),
@@ -2633,7 +2640,7 @@ class PointToPointAlignmentDialog(QtWidgets.QDialog):
 
         self.img_object = img_object
         self.temp_folder = temp_folder
-        self.theta = [float(v) for v in theta]
+        self.theta = list(tt.lens_alignment.normalize_theta(theta, getattr(img_object, 'lens_deformation', 0.0)))
         self.rgb_full = OrthoAlignmentDialog._ensure_rgb_uint8(rgb_bgr)
         self.ir_full = OrthoAlignmentDialog._ensure_rgb_uint8(ir_bgr)
         self.rgb_disp = OrthoAlignmentDialog._downscale_for_ui(self.rgb_full)
@@ -2659,6 +2666,29 @@ class PointToPointAlignmentDialog(QtWidgets.QDialog):
         )
         instruction.setWordWrap(True)
         root.addWidget(instruction)
+
+        lens_controls = QHBoxLayout()
+        lens_controls.addWidget(QLabel('Lens deformation'))
+        self.lens_spin = QDoubleSpinBox(self)
+        self.lens_spin.setRange(-.25, .25)
+        self.lens_spin.setDecimals(4)
+        self.lens_spin.setSingleStep(.005)
+        self.lens_spin.setValue(self.theta[3])
+        self.lens_spin.setToolTip('Negative: barrel · Positive: pincushion · Zero: XML calibration only')
+        lens_controls.addWidget(self.lens_spin)
+        self.optimize_lens_cb = QCheckBox('Optimize lens deformation', self)
+        self.optimize_lens_cb.setChecked(True)
+        lens_controls.addWidget(self.optimize_lens_cb)
+        lens_controls.addWidget(InfoTipButton(
+            'This single coefficient adds radial deformation after the XML IR calibration. '
+            'Negative adds barrel deformation; positive adds pincushion deformation. '
+            'The coefficient is the fractional radial displacement at the IR frame corners.\n'
+            'Lens optimization needs at least 4 pairs, preferably 6–10 near both the centre and edges. '
+            'Uncheck optimization to keep a manually chosen value and fit only zoom/offsets. '
+            'Raw temperatures and annotation coordinates stay unchanged.', self,
+            name='Lens alignment information'))
+        lens_controls.addStretch()
+        root.addLayout(lens_controls)
 
         self.viewer_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.viewer_splitter.setChildrenCollapsible(False)
@@ -2724,6 +2754,13 @@ class PointToPointAlignmentDialog(QtWidgets.QDialog):
         self.button_box.accepted.connect(self.accept)
         self.button_box.rejected.connect(self.reject)
         root.addWidget(self.button_box)
+        self.lens_spin.valueChanged.connect(self._on_lens_settings_changed)
+        self.optimize_lens_cb.toggled.connect(self._on_lens_settings_changed)
+        self._update_info()
+
+    def _on_lens_settings_changed(self, *_):
+        self.theta[3] = self.lens_spin.value()
+        self._invalidate_fit()
         self._update_info()
 
     @staticmethod
@@ -2842,12 +2879,14 @@ class PointToPointAlignmentDialog(QtWidgets.QDialog):
             next_text = f"Select infrared point {len(self.rgb_points)}."
         else:
             next_text = f"Select RGB point {len(self.rgb_points) + 1}."
-        requirement = "Ready to align." if complete >= 3 and len(self.rgb_points) == len(self.ir_points) else "At least 3 complete pairs are required."
+        minimum = 4 if self.optimize_lens_cb.isChecked() else 3
+        ready = complete >= minimum and len(self.rgb_points) == len(self.ir_points)
+        requirement = "Ready to align." if ready else f"At least {minimum} complete pairs are required."
         self.info_label.setText(
             f"Complete pairs: {complete}. {next_text} {requirement}"
         )
         self.btn_align.setEnabled(
-            complete >= 3 and len(self.rgb_points) == len(self.ir_points)
+            ready
         )
         self.btn_clear_last.setEnabled(bool(self.rgb_points or self.ir_points))
         self.btn_clear_all.setEnabled(bool(self.rgb_points or self.ir_points))
@@ -2923,11 +2962,12 @@ class PointToPointAlignmentDialog(QtWidgets.QDialog):
         return ""
 
     def _align_and_preview(self):
-        if len(self.rgb_points) < 3 or len(self.rgb_points) != len(self.ir_points):
+        minimum = 4 if self.optimize_lens_cb.isChecked() else 3
+        if len(self.rgb_points) < minimum or len(self.rgb_points) != len(self.ir_points):
             QMessageBox.warning(
                 self,
                 "Not enough points",
-                "Add at least three complete RGB/infrared point pairs.",
+                f"Add at least {minimum} complete RGB/infrared point pairs.",
             )
             return
         try:
@@ -2937,6 +2977,7 @@ class PointToPointAlignmentDialog(QtWidgets.QDialog):
                 self.rgb_full.shape[:2],
                 self.ir_full.shape[:2],
                 initial_theta=self.theta,
+                optimize_lens=self.optimize_lens_cb.isChecked(),
             )
         except Exception as exc:
             QMessageBox.warning(self, "Alignment failed", str(exc))
@@ -2947,14 +2988,19 @@ class PointToPointAlignmentDialog(QtWidgets.QDialog):
 
         self._fit_result = result
         self.theta = [float(v) for v in result["theta"]]
+        with QtCore.QSignalBlocker(self.lens_spin):
+            self.lens_spin.setValue(self.theta[3])
         inlier_count = int(np.count_nonzero(result["inlier_mask"]))
         total = len(self.rgb_points)
         self.result_label.setText(
             f"Proposed alignment — zoom: {self.theta[0]:.5f}, "
             f"x-offset: {self.theta[2]:.2f}, y-offset: {self.theta[1]:.2f}. "
+            f"Lens deformation: {self.theta[3]:+.4f}. "
             f"RMS: {result['rms']:.2f} px; inlier RMS: {result['inlier_rms']:.2f} px; "
             f"maximum: {result['max_error']:.2f} px; points used: {inlier_count}/{total}."
             + self._coverage_warning()
+            + (' Lens correction reached its safety limit; check correspondences.'
+               if result.get('lens_at_limit') else '')
         )
         self._draw_residuals()
         self.apply_button.setEnabled(True)

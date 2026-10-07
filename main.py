@@ -31,6 +31,7 @@ from pathlib import Path
 from multiprocessing import freeze_support
 from functools import wraps
 from collections import Counter
+from dataclasses import replace
 from PIL import Image
 from matplotlib import cm as mpl_cm
 import matplotlib.colors as mpl_colors
@@ -829,6 +830,7 @@ class DroneIrWindow(QMainWindow):
             self.actionReset_all.triggered.connect(lambda: self.project.reset_requested())
             self.actionToggle_stylesheet.triggered.connect(self.toggle_stylesheet)
             self.actionOptions.triggered.connect(self.open_options)
+            self.actionDrone_catalogue.triggered.connect(lambda checked=False: self.open_drone_catalogue())
             self.actionGlobal_refl_adjust.triggered.connect(self.global_adjust_refl_temp)
 
             # Processing actions
@@ -1197,6 +1199,7 @@ class DroneIrWindow(QMainWindow):
                 new_param = dict(cur_img.thermal_param)
                 new_param['reflection'] = optimal_refl
                 cur_img.update_data_from_param(new_param)
+                self.refresh_measurements_from_raw_data(cur_img)
 
                 adjusted.append((i, optimal_refl))
                 debug(f"Global refl. adjust: image {i} -> refl={optimal_refl:.2f} °C")
@@ -1290,6 +1293,12 @@ class DroneIrWindow(QMainWindow):
 
             for img in self.images:
                 img.update_data_from_param(copy.deepcopy(params))
+                self.refresh_measurements_from_raw_data(img)
+
+            # Refresh the active callouts, histogram and preview immediately;
+            # inactive images keep their updated samples for analytics/export.
+            self.switch_image_data()
+            self.update_img_preview()
 
             info(f"Applied radiometric settings to all {len(self.images)} images: {params}")
             QMessageBox.information(self, "Done",
@@ -1622,10 +1631,7 @@ class DroneIrWindow(QMainWindow):
         # create annotation (object)
         new_pt_annot = tt.PointMeas(qpointf)
         sx, sy = self._get_scene_to_raw_scale()
-        raw_h, raw_w = self.work_image.raw_data_undis.shape[:2]
-        x = int(np.clip(round(qpointf.x() * sx), 0, raw_w - 1))
-        y = int(np.clip(round(qpointf.y() * sy), 0, raw_h - 1))
-        new_pt_annot.temp = self.work_image.raw_data_undis[y, x]
+        new_pt_annot.compute_data(self.work_image.raw_data_undis, scale_x=sx, scale_y=sy)
         new_pt_annot.create_items(temp_unit=self.temp_unit)
         self.viewer.add_item_from_annot(new_pt_annot.ellipse_item)
         self.viewer.add_item_from_annot(new_pt_annot.text_item)
@@ -1695,6 +1701,8 @@ class DroneIrWindow(QMainWindow):
 
     def retrace_items(self):
         if self.work_image is not None:
+            if getattr(self.work_image, '_measurement_data_dirty', False):
+                self.refresh_measurements_from_raw_data()
             ensure_annotation_items(self.work_image, self.temp_unit)
         selected = self.viewer.selected_annotation
         self.viewer.clean_scene()
@@ -1811,49 +1819,14 @@ class DroneIrWindow(QMainWindow):
         self.pushButton_hide_markers.setToolTip('Show all temperature markers' if hidden else
                                                'Hide all temperature markers (keep measurement shapes and vertices)')
 
-    def refresh_measurements_from_raw_data(self):
-        """Recompute all measurement values/items from current raw thermal data."""
-        if self.work_image is None or self.work_image.raw_data_undis is None:
+    def refresh_measurements_from_raw_data(self, image=None):
+        """Refresh all numeric samples; only build callouts for the active image."""
+        from tools.measurement_refresh import refresh_measurement_data
+        image = self.work_image if image is None else image
+        if image is None:
             return
-
-        raw_data = self.work_image.raw_data_undis
-        h, w = raw_data.shape[:2]
-
-        for point in self.work_image.meas_point_list:
-            x = int(point.qpoint.x())
-            y = int(point.qpoint.y())
-            if 0 <= x < w and 0 <= y < h:
-                point.temp = raw_data[y, x]
-            point.text_item = None
-            point.ellipse_item = None
-            point.create_items(temp_unit=self.temp_unit)
-
-        for rect in self.work_image.meas_rect_list:
-            coords = rect.get_coord_from_item(rect.main_item)
-            rect.compute_temp_data(coords, raw_data)
-            rect.text_items.clear()
-            rect.ellipse_items.clear()
-            if rect.data_roi is not None and rect.data_roi.size > 0:
-                rect.compute_highlights(temp_unit=self.temp_unit)
-                rect.create_items(temp_unit=self.temp_unit)
-
-        for line in self.work_image.meas_line_list:
-            line.compute_data(raw_data)
-            line.spot_items.clear()
-            line.text_items.clear()
-            if line.data_roi is not None and len(line.data_roi) > 0:
-                line.compute_highlights()
-                line.create_items(temp_unit=self.temp_unit)
-
-        for polyline in getattr(self.work_image, 'meas_polyline_list', []):
-            polyline.compute_data(raw_data)
-            polyline.compute_highlights()
-            polyline.create_items(temp_unit=self.temp_unit)
-        for polygon in getattr(self.work_image, 'meas_polygon_list', []):
-            polygon.compute_temp_data(polygon.get_coord_from_item(polygon.main_item), raw_data)
-            polygon.compute_highlights(temp_unit=self.temp_unit)
-            polygon.create_items(temp_unit=self.temp_unit)
-        self.work_image._measurement_data_dirty = False
+        if refresh_measurement_data(image, self.temp_unit) and image is self.work_image:
+            ensure_annotation_items(image, self.temp_unit)
 
     def change_meas_color(self):
         self.viewer.change_meas_color()
@@ -2489,6 +2462,8 @@ class DroneIrWindow(QMainWindow):
             folder = sources.project_folder
             review = FolderImportDialog(folder, self, sources=sources)
             accepted = review.exec()
+            sources = replace(sources, include_subfolders=bool(review.recursive.isChecked()))
+            initial_sources = sources
             if review.change_sources_requested:
                 review.deleteLater()
                 continue
@@ -2551,7 +2526,8 @@ class DroneIrWindow(QMainWindow):
                 'zoom_paths': [path for image in prepared for path in image.zoom_paths],
                 'captures': [image.source_metadata for image in prepared],
                 'correct_rgb_distortion': correct_rgb,
-                'import_sources': {'layout': sources.layout, 'folders': dict(sources.roots)},
+                'import_sources': {'layout': sources.layout, 'folders': dict(sources.roots),
+                                   'include_subfolders': sources.include_subfolders},
             }
             json_file = os.path.join(app_folder, 'data.json')
             with open(json_file, 'w', encoding='utf-8') as file:
@@ -3262,12 +3238,13 @@ class DroneIrWindow(QMainWindow):
         zoom = self.work_image.zoom
         y_off = self.work_image.y_offset
         x_off = self.work_image.x_offset
+        lens = getattr(self.work_image, 'lens_deformation', 0.0)
 
         print(f'Here are the work values! zoom:{zoom}, y offset:{y_off}, x offset: {x_off}')
 
-        dialog = dia.AlignmentDialog(self.work_image, temp_folder, theta=[zoom, y_off, x_off])
+        dialog = dia.AlignmentDialog(self.work_image, temp_folder, theta=[zoom, y_off, x_off, lens])
         if dialog.exec():
-            zoom, y_off, x_off = dialog.theta
+            zoom, y_off, x_off, lens = tt.lens_alignment.normalize_theta(dialog.theta, lens)
 
             # Alignment is camera-specific. Never propagate a transform from
             # one model to a different model in a mixed project.
@@ -3302,8 +3279,11 @@ class DroneIrWindow(QMainWindow):
                 scale_y = target_size[1] / source_size[1] if source_size and target_size else 1
                 self.images[idx].y_offset = y_off * scale_y
                 self.images[idx].x_offset = x_off * scale_x
+                self.images[idx].lens_deformation = float(lens)
                 self.images[idx].rgb_preview_path = ''
             # Crops regenerate on demand, not for every selected image now.
+            if hasattr(self, 'project'):
+                self.project.mark_dirty()
             self.miniat_finish()
 
     def miniat_finish(self):
@@ -4143,6 +4123,7 @@ class DroneIrWindow(QMainWindow):
         add_icon(res.find('img/svg_icons/reset.svg'), self.actionReset_all)
         # self.add_icon(res.find('img/svg_icons/settings.svg'), self.actionParameters)
         add_icon(res.find('img/svg_icons/info.svg'), self.actionInfo)
+        add_icon(res.find('img/svg_icons/drone.svg'), self.actionDrone_catalogue)
         add_icon(res.find('img/svg_icons/point.svg'), self.actionSpot_meas)
         add_icon(res.find('img/svg_icons/line.svg'), self.actionLine_meas)
         add_icon(res.find('img/svg_icons/polyline.svg'), self.actionPolyline_meas)
@@ -4196,6 +4177,14 @@ class DroneIrWindow(QMainWindow):
     def temp_unit_suffix(self):
         """Return the unit suffix string for the current temperature unit."""
         return '°F' if self.temp_unit == 'F' else '°C'
+
+    def open_drone_catalogue(self):
+        """Read-only camera reference, also available before importing a folder."""
+        from drone_catalogue_dialog import DroneCatalogueDialog
+        image = getattr(self, 'work_image', None)
+        model = getattr(getattr(image, 'drone_model', None), 'name', None)
+        dialog = DroneCatalogueDialog(parent=self, initial_model=model)
+        dialog.exec()
 
     def open_options(self):
         """Open the options dialog and apply changes."""

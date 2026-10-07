@@ -265,6 +265,7 @@
      <string>Settings</string>
     </property>
     <addaction name="actionOptions"/>
+    <addaction name="actionDrone_catalogue"/>
     <addaction name="actionGlobal_refl_adjust"/>
     <addaction name="actionToggle_stylesheet"/>
    </widget>
@@ -1570,6 +1571,14 @@
   <action name="actionToggle_stylesheet">
    <property name="text">
     <string>Change App Style</string>
+   </property>
+  </action>
+  <action name="actionDrone_catalogue">
+   <property name="text">
+    <string>Drone catalogue</string>
+   </property>
+   <property name="toolTip">
+    <string>Sensor specifications, optical calibration and IR-to-wide-RGB alignment defaults</string>
    </property>
   </action>
   <action name="actionGlobal_refl_adjust">

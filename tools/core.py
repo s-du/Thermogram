@@ -22,6 +22,7 @@ import hashlib
 import tempfile
 import uuid
 from tools.processing_cache import cache_for_image, file_signature
+from tools.drone_catalogue import drone_entry
 from utils.ui import AnnotationLabel, annotation_marker, configure_annotation_item
 
 
@@ -530,6 +531,13 @@ class CameraUndistorter:
 class DroneModel:
     def __init__(self, name):
         self.name = name
+        # Shared with the read-only catalogue; residual lens correction is
+        # separate from XML calibration and can be overridden per image.
+        defaults = drone_entry(name).alignment
+        self.zoom = defaults.zoom
+        self.x_offset = defaults.x_offset
+        self.y_offset = defaults.y_offset
+        self.lens_deformation = defaults.lens_deformation
         if name == 'MAVIC2-ENTERPRISE-ADVANCED':
             self.ir_xml_path = m2t_ir_xml_path
             self.rgb_xml_path = m2t_rgb_xml_path
@@ -546,9 +554,6 @@ class DroneModel:
             self.K_ir = cv_file.getNode("Camera_Matrix").mat()
             self.d_ir = cv_file.getNode("Distortion_Coefficients").mat()
             self.extend = 0.332
-            self.x_offset = 50
-            self.y_offset = 35
-            self.zoom = 1.506
 
         elif name == 'M3T':
             self.ir_xml_path = m3t_ir_xml_path
@@ -564,9 +569,6 @@ class DroneModel:
             self.K_ir = cv_file.getNode("Camera_Matrix").mat()
             self.d_ir = cv_file.getNode("Distortion_Coefficients").mat()
             self.extend = 0.3504
-            self.x_offset = -19
-            self.y_offset = 23
-            self.zoom = 1.516
 
         elif name == 'M30T':
             self.ir_xml_path = m30t_ir_xml_path
@@ -582,9 +584,6 @@ class DroneModel:
             self.K_ir = cv_file.getNode("Camera_Matrix").mat()
             self.d_ir = cv_file.getNode("Distortion_Coefficients").mat()
             self.extend = 0.3504
-            self.x_offset = 48
-            self.y_offset = -6.9
-            self.zoom = 1.53
 
         elif name == 'M4T':
             self.ir_xml_path = m4t_ir_xml_path
@@ -604,9 +603,6 @@ class DroneModel:
             self.K_ir = cv_file.getNode("Camera_Matrix").mat()
             self.d_ir = cv_file.getNode("Distortion_Coefficients").mat()
             self.extend = 0.3504
-            self.x_offset = 6.0
-            self.y_offset = 9.7
-            self.zoom = 2.206
 
         elif name == 'H30T':
             self.ir_xml_path = h30t_ir_xml_path
@@ -626,9 +622,6 @@ class DroneModel:
             self.K_ir = cv_file.getNode("Camera_Matrix").mat()
             self.d_ir = cv_file.getNode("Distortion_Coefficients").mat()
             self.extend = 2.23
-            self.x_offset = 7.1
-            self.y_offset = -50.3
-            self.zoom = 2.23
 
         elif name in ('M5T', 'M5TS'):
             self.ir_xml_path = m5t_ir_xml_path
@@ -647,9 +640,6 @@ class DroneModel:
             self.d_ir = cv_file.getNode("Distortion_Coefficients").mat()
             cv_file.release()
             self.extend = 0.3504
-            self.x_offset = 2.8
-            self.y_offset = 24.6
-            self.zoom = 2.36
 
         else:
             raise ValueError(f"Unsupported DJI thermal camera model: {name!r}")
@@ -681,6 +671,7 @@ class ProcessedIm:
             extend=None,
             correct_rgb_distortion=False,
             processing_cache=None,
+            lens_deformation=None,
     ):
         # General infos
         self.path = path
@@ -706,6 +697,8 @@ class ProcessedIm:
         self.zoom = drone_model.zoom if zoom is None else zoom
         self.x_offset = drone_model.x_offset if x_offset is None else x_offset
         self.y_offset = drone_model.y_offset if y_offset is None else y_offset
+        self.lens_deformation = (getattr(drone_model, 'lens_deformation', 0.0)
+                                 if lens_deformation is None else float(lens_deformation))
         self.extend = getattr(drone_model, "extend", None) if extend is None else extend
         self.dim_undis_ir = getattr(drone_model, 'dim_undis_ir', None)
         self.correct_rgb_distortion = bool(correct_rgb_distortion)
@@ -793,7 +786,7 @@ class ProcessedIm:
         # image's previous parameters or replace valid measurement data.
         raw, undistorted = cache_for_image(self).get_or_create(
             key, lambda: extract_raw_data(params, self.path, self.undistorder_ir))
-        if self._raw_key is not None and self._raw_key != key:
+        if params != self.thermal_param or (self._raw_key is not None and self._raw_key != key):
             self._measurement_data_dirty = True
         self.thermal_param = params
         self.raw_data, self.raw_data_undis = raw, undistorted
@@ -1108,6 +1101,18 @@ class PointMeas:
         self.text_item = None
         self.temp = 0
         self.all_items = []
+        self._scene_scale = (1., 1.)
+
+    def compute_data(self, raw_data, scale_x=None, scale_y=None):
+        """Use the same native pixel on creation, refresh and analytics."""
+        sx, sy = self._scene_scale
+        self._scene_scale = (sx if scale_x is None else float(scale_x),
+                             sy if scale_y is None else float(scale_y))
+        sx, sy = self._scene_scale
+        height, width = raw_data.shape[:2]
+        x = int(np.clip(round(self.qpoint.x() * sx), 0, width - 1))
+        y = int(np.clip(round(self.qpoint.y() * sy), 0, height - 1))
+        self.temp = raw_data[y, x]
 
     @staticmethod
     def _display_temp(t, unit='C'):
@@ -1142,6 +1147,7 @@ class LineMeas:
         self.tmin = 0
         self.tmax = 0
         self.tmean = 0
+        self.tstd = 0
 
     def compute_data(self, raw_data, scale_x=None, scale_y=None):
         if scale_x is not None:
@@ -1191,8 +1197,15 @@ class LineMeas:
 
     def compute_highlights(self):
         from tools import thermal_tools as tt
-        self.tmax = np.amax(self.data_roi)
-        self.tmin = np.amin(self.data_roi)
+        data = np.asarray(self.data_roi)
+        finite = data[np.isfinite(data)]
+        if finite.size:
+            self.tmax = float(finite.max())
+            self.tmin = float(finite.min())
+            self.tmean = float(finite.mean())
+            self.tstd = float(finite.std())
+        else:
+            self.tmin = self.tmax = self.tmean = self.tstd = float('nan')
 
         maxima_idx, minima_idx = tt.find_local_extrema(self.data_roi, order=10)
         self.local_maxima = maxima_idx
@@ -1304,11 +1317,7 @@ class PolylineMeas(LineMeas):
             raise ValueError('The polyline contains no valid temperature samples')
 
     def compute_highlights(self):
-        from tools import thermal_tools as tt
-        self.tmax = float(np.nanmax(self.data_roi))
-        self.tmin = float(np.nanmin(self.data_roi))
-        self.tmean = float(np.nanmean(self.data_roi))
-        self.local_maxima, self.local_minima = tt.find_local_extrema(self.data_roi, order=10)
+        super().compute_highlights()
 
     def create_items(self, temp_unit='C'):
         self.spot_items.clear()

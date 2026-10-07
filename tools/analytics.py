@@ -67,10 +67,9 @@ def _current_samples(image, annotation, kind):
     raw = getattr(image, 'raw_data_undis', None)
     if raw is not None and np.ndim(raw) == 2 and np.size(raw):
         if kind == 'Spot':
-            x, y = int(annotation.qpoint.x()), int(annotation.qpoint.y())
-            if 0 <= y < raw.shape[0] and 0 <= x < raw.shape[1]:
-                return np.asarray([raw[y, x]])
-            return np.asarray([np.nan])
+            snapshot = copy(annotation)
+            snapshot.compute_data(raw)
+            return np.asarray([snapshot.temp])
         # Copy the measurement shell, never its graphics items or full image.
         # These sampling methods replace data arrays without modifying items.
         snapshot = copy(annotation)

@@ -20,6 +20,7 @@ from scipy.optimize import least_squares
 from blend_modes import dodge, multiply, overlay, normal
 from tools.core import *
 from tools.processing_cache import cache_for_image, file_signature
+from tools import alignment as lens_alignment
 
 # PySide6 imports
 from PyQt6 import QtCore
@@ -110,7 +111,8 @@ def rgb_cache_key(img_obj, undistort_rgb=None, preview=False):
     correction = bool(getattr(img_obj, 'correct_rgb_distortion', False)) if undistort_rgb is None else bool(undistort_rgb)
     return ('rgb-preview-v2' if preview else 'rgb-native-v2',
             file_signature(getattr(img_obj, 'rgb_path_original', '') or getattr(img_obj, 'rgb_path', '')),
-            img_obj.zoom, img_obj.x_offset, img_obj.y_offset, tuple(img_obj.dim_undis_ir), correction,
+            img_obj.zoom, img_obj.x_offset, img_obj.y_offset, getattr(img_obj, 'lens_deformation', 0.0),
+            tuple(img_obj.dim_undis_ir), correction,
             file_signature(getattr(img_obj.drone_model, 'rgb_xml_path', '')) if correction else None)
 
 
@@ -122,7 +124,8 @@ def rgb_preview_array(img_obj):
         if rgb is None:
             raise ValueError(f'Could not read RGB image: {img_obj.rgb_path_original}')
         params = SimpleNamespace(dim_undis_ir=img_obj.dim_undis_ir, zoom=img_obj.zoom,
-                                 x_offset=img_obj.x_offset / 2, y_offset=img_obj.y_offset / 2)
+                                 x_offset=img_obj.x_offset / 2, y_offset=img_obj.y_offset / 2,
+                                 lens_deformation=getattr(img_obj, 'lens_deformation', 0.0))
         crop = match_rgb_custom_parameters_zoom(rgb, params)
         if crop is None or not crop.size:
             raise ValueError('Empty matched RGB preview')
@@ -891,7 +894,7 @@ class RunnerDJI(QtCore.QRunnable):
             # Export Pic-in-Pic if needed
             if picpic_subfolder and has_rgb:
                 picpic_path = os.path.join(picpic_subfolder, name)
-                insert_th_in_rgb(img, dest_path, picpic_path, img, self.file_format)
+                insert_th_in_rgb(img, dest_path, picpic_path, img, self.file_format, undis=self.undis)
 
             # Export RGB Image if needed
             if rgb_subfolder and has_rgb:
@@ -1060,6 +1063,7 @@ class RunnerMiniature(QtCore.QRunnable):
                         zoom=getattr(params, 'zoom', 1.0),
                         x_offset=getattr(params, 'x_offset', 0.0) * scale,
                         y_offset=getattr(params, 'y_offset', 0.0) * scale,
+                        lens_deformation=getattr(params, 'lens_deformation', 0.0),
                     )
                 else:
                     params_for_crop = params
@@ -1130,44 +1134,26 @@ def map_rgb_points_to_ir(rgb_points, theta, rgb_shape, ir_shape):
     """Map full-resolution RGB points into the rendered IR coordinate system.
 
     ``theta`` follows the alignment-dialog convention:
-    ``[zoom, y_offset, x_offset]``. The equations mirror
+    ``[zoom, y_offset, x_offset, optional_lens_deformation]``. The equations mirror
     :func:`match_rgb_custom_parameters_zoom` without raster rounding.
     """
-    points = np.asarray(rgb_points, dtype=np.float64)
-    if points.ndim != 2 or points.shape[1] != 2:
-        raise ValueError("RGB points must be an Nx2 array")
-
-    rgb_h, rgb_w = (float(rgb_shape[0]), float(rgb_shape[1]))
-    ir_h, ir_w = (float(ir_shape[0]), float(ir_shape[1]))
-    if min(rgb_h, rgb_w, ir_h, ir_w) <= 0:
-        raise ValueError("RGB and IR dimensions must be positive")
-
-    zoom_value, y_offset, x_offset = (float(v) for v in theta)
-    if zoom_value <= 0:
-        raise ValueError("Zoom must be positive")
-
-    aspect_factor = (rgb_w / rgb_h) / (ir_w / ir_h)
-    effective_rgb_h = rgb_h * aspect_factor
-
-    predicted = np.empty_like(points, dtype=np.float64)
-    predicted[:, 0] = (
-        ir_w / 2.0
-        + (points[:, 0] - rgb_w / 2.0 - x_offset) * ir_w * zoom_value / rgb_w
-    )
-    predicted[:, 1] = (
-        ir_h / 2.0
-        + (points[:, 1] - rgb_h / 2.0 - y_offset) * ir_h * zoom_value / effective_rgb_h
-    )
-    return predicted
+    return lens_alignment.map_rgb_points_to_ir(rgb_points, theta, rgb_shape, ir_shape)
 
 
-def fit_rgb_to_ir_alignment(rgb_points, ir_points, rgb_shape, ir_shape, initial_theta=None):
-    """Fit zoom and offsets from corresponding RGB/IR point pairs.
+def fit_rgb_to_ir_alignment(rgb_points, ir_points, rgb_shape, ir_shape, initial_theta=None,
+                            optimize_lens=False):
+    """Fit zoom/offsets and optionally one residual lens coefficient.
 
-    A two-point RANSAC-style seed is used when at least four pairs are
+    Three-value callers retain the existing zero-deformation fit. A four-value
+    theta keeps its coefficient fixed unless ``optimize_lens`` is enabled.
+    A two-point RANSAC-style seed is used when at least four legacy pairs are
     available, followed by bounded robust least squares. Returned residuals
     are expressed in IR pixels and include every supplied point.
     """
+    if optimize_lens or initial_theta is not None and len(initial_theta) == 4:
+        return lens_alignment.fit_lens_alignment(
+            rgb_points, ir_points, rgb_shape, ir_shape,
+            initial_theta if initial_theta is not None else [1, 0, 0, 0], optimize_lens)
     rgb_points = np.asarray(rgb_points, dtype=np.float64)
     ir_points = np.asarray(ir_points, dtype=np.float64)
     if rgb_points.shape != ir_points.shape or rgb_points.ndim != 2 or rgb_points.shape[1] != 2:
@@ -1283,6 +1269,13 @@ def match_rgb_custom_parameters_zoom(cv_img, drone_model):
         w_ir, h_ir = drone_model.drone_model.dim_undis_ir
     else:
         raise AttributeError("No dim_undis_ir available for RGB matching")
+
+    if getattr(drone_model, 'lens_deformation', 0.0) != 0:
+        theta = lens_alignment.alignment_theta(drone_model)
+        # Keep native crop dimensions; only its sampling geometry changes.
+        crop_w = max(1, 2 * int(w2 / theta[0] / 2))
+        crop_h = max(1, 2 * int(w2 * h_ir / w_ir / theta[0] / 2))
+        return lens_alignment.rgb_on_ir_grid(cv_img, theta, (h_ir, w_ir), (crop_w, crop_h))
 
     zoom = drone_model.zoom
     x_offset = drone_model.x_offset
@@ -1850,8 +1843,6 @@ def process_th_image_with_zoom(
     if cv_rgb is None:
         cv_rgb = read_rgb_for_processing(img_obj)
     _stamp("read rgb")
-    h_rgb, w_rgb = cv_rgb.shape[:2]
-
     if prepare_ir:
         prepare_alignment_ir(img_obj, out_folder)
         _stamp("prepare IR")
@@ -1862,84 +1853,8 @@ def process_th_image_with_zoom(
     _stamp("read IR")
 
     h_ir, w_ir = cv_ir.shape[:2]  # get resulting dimension of thermal image
-    dim_undis_ir = (w_ir, h_ir)  # The size we need to match
-
-    zoom = theta[0]  # zoom factor
-    y_offset = theta[1]  # vertical shift
-    x_offset = theta[2]  # horizontal shift
-
-    if h_ir == 0:
-        aspect_factor = 1
-    else:
-        aspect_factor = (w_rgb / h_rgb) / (
-                w_ir / h_ir)  # Aspect ratio adjustment to fit RGB image to IR
-
-    new_h = h_rgb * aspect_factor
-
-    # Adjust crop size based on zoom factor
-    ret_x = int((w_rgb / zoom) / 2)
-    ret_y = int((new_h / zoom) / 2)
-
-    # Calculate crop bounds
-    x1 = int(w_rgb / 2 + x_offset) - ret_x
-    x2 = int(w_rgb / 2 + x_offset) + ret_x
-    y1 = int(h_rgb / 2 + y_offset) - ret_y
-    y2 = int(h_rgb / 2 + y_offset) + ret_y
-
-    # Check if crop bounds go beyond the image dimensions
-    pad_top = max(0, -y1)
-    pad_bottom = max(0, y2 - h_rgb)
-    pad_left = max(0, -x1)
-    pad_right = max(0, x2 - w_rgb)
-
-    # Pad the image if necessary
-    if pad_top > 0 or pad_bottom > 0 or pad_left > 0 or pad_right > 0:
-        cv_rgb = cv2.copyMakeBorder(
-            cv_rgb,
-            pad_top, pad_bottom, pad_left, pad_right,
-            cv2.BORDER_CONSTANT,
-            value=[0, 0, 0]  # Black padding
-        )
-
-    # Update bounds after padding
-    x1 += pad_left
-    x2 += pad_left
-    y1 += pad_top
-    y2 += pad_top
-
-    rgb_crop = cv_rgb[y1:y2, x1:x2]
-    _stamp("crop")
-
-    if replace_rgb_with_th:
-        cv_rgb_copy = copy.deepcopy(cv_rgb)
-        # Get the dimensions of the RGB cropped region
-        target_h, target_w = rgb_crop.shape[:2]
-
-        # Resize the infrared image to match the cropped RGB region dimensions
-        cv_ir_resized = cv2.resize(cv_ir, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-
-        # Replace the RGB crop with the resized infrared image
-        cv_rgb_copy[y1:y2, x1:x2] = cv_ir_resized
-
-    # Handle zoom < 1: padding is needed to match the final size to the infrared image size
-    if zoom < 1:
-        # Resize cropped region according to zoom
-        rgb_crop_resized = cv2.resize(rgb_crop, (int(w_ir * zoom), int(h_ir * zoom)))
-
-        # Calculate padding required to match IR image size
-        pad_x = max(0, (dim_undis_ir[0] - rgb_crop_resized.shape[1]) // 2)
-        pad_y = max(0, (dim_undis_ir[1] - rgb_crop_resized.shape[0]) // 2)
-
-        # Pad the resized image to fit the infrared image size
-        rgb_dest = cv2.copyMakeBorder(rgb_crop_resized, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT,
-                                      value=[0, 0, 0])
-
-        # Ensure the final padded image is exactly the size of the IR image
-        rgb_dest = cv2.resize(rgb_dest, (w_ir, h_ir))  # Trim any excess padding to fit IR dimensions
-
-    else:
-        # Resize the cropped image directly to the IR dimensions if zoom >= 1 (no padding needed)
-        rgb_dest = cv2.resize(rgb_crop, dim_undis_ir, interpolation=cv2.INTER_AREA)
+    theta = lens_alignment.normalize_theta(theta, getattr(img_obj, 'lens_deformation', 0.0))
+    rgb_dest = lens_alignment.rgb_on_ir_grid(cv_rgb, theta, (h_ir, w_ir), (w_ir, h_ir))
     _stamp("resize/pad")
 
     # Save resized or padded image
@@ -1971,7 +1886,7 @@ def process_th_image_with_zoom(
         _stamp("skip write ir lines")
 
     # Compute difference
-    diff = cv2.subtract(lines_ir, lines_rgb)
+    diff = lines_ir.astype(np.float32) - lines_rgb.astype(np.float32)
     err = np.sum(diff ** 2)
     mse = err / (float(h_ir * w_ir))
     _stamp("mse")
@@ -1985,10 +1900,53 @@ def process_th_image_with_zoom(
         return mse, rgb_dest, lines_rgb, lines_ir
     return mse
 
-def insert_th_in_rgb_fast(img_obj, ir_path, dest_path, drone_model, extension):
+def _insert_thermal_with_lens(cv_rgb, cv_ir, params):
+    """Inverse-warp IR into untouched RGB coordinates, with an exact support mask."""
+    theta = lens_alignment.alignment_theta(params)
+    reference_w, reference_h = params.dim_undis_ir
+    shape = (reference_h, reference_w)
+    # Only build maps for the thermal support, not the whole 8K RGB frame.
+    edge_x = np.linspace(0, reference_w, 33)
+    edge_y = np.linspace(0, reference_h, 33)
+    border = np.vstack((np.column_stack((edge_x, np.zeros(33))),
+                        np.column_stack((edge_x, np.full(33, reference_h))),
+                        np.column_stack((np.zeros(33), edge_y)),
+                        np.column_stack((np.full(33, reference_w), edge_y))))
+    mapped = lens_alignment.map_ir_points_to_rgb(border, theta, cv_rgb.shape, shape)
+    h, w = cv_rgb.shape[:2]
+    x1, y1 = np.maximum(np.floor(mapped.min(axis=0)).astype(int) - 1, 0)
+    x2, y2 = np.minimum(np.ceil(mapped.max(axis=0)).astype(int) + 1, [w, h])
+    output, mask = cv_rgb.copy(), np.zeros((h, w), np.uint8)
+    if x2 <= x1 or y2 <= y1:
+        return output, mask
+    for start in range(y1, y2, 128):
+        stop = min(y2, start + 128)
+        xx, yy = np.meshgrid(np.arange(x1, x2), np.arange(start, stop))
+        points = lens_alignment.map_rgb_points_to_ir(
+            np.column_stack((xx.ravel(), yy.ravel())), theta, cv_rgb.shape, shape).reshape(stop - start, x2 - x1, 2)
+        valid = ((points[..., 0] >= 0) & (points[..., 0] < reference_w) &
+                 (points[..., 1] >= 0) & (points[..., 1] < reference_h))
+        mx = ((points[..., 0] + .5) * cv_ir.shape[1] / reference_w - .5).astype(np.float32)
+        my = ((points[..., 1] + .5) * cv_ir.shape[0] / reference_h - .5).astype(np.float32)
+        thermal = cv2.remap(cv_ir, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        output[start:stop, x1:x2][valid] = thermal[valid]
+        mask[start:stop, x1:x2][valid] = 255
+    return output, mask
+
+
+def insert_th_in_rgb_fast(img_obj, ir_path, dest_path, drone_model, extension, undis=True):
     # Read RGB and IR images
     cv_rgb = read_rgb_for_processing(img_obj)
     cv_ir = ir_path if isinstance(ir_path, np.ndarray) else cv_read_all_path(ir_path)
+
+    if getattr(drone_model, 'lens_deformation', 0.0) != 0:
+        if not undis:
+            cv_ir, _ = img_obj.undistorder_ir.undis(cv_ir)
+        output, mask = _insert_thermal_with_lens(cv_rgb, cv_ir, drone_model)
+        if dest_path is not None:
+            cv_write_all_path(output, dest_path)
+            cv_write_all_path(mask, os.path.splitext(dest_path)[0] + '_mask.' + extension)
+        return output
 
     h_rgb, w_rgb = cv_rgb.shape[:2]
     h_ir, w_ir = cv_ir.shape[:2]
@@ -2050,7 +2008,9 @@ def insert_th_in_rgb_fast(img_obj, ir_path, dest_path, drone_model, extension):
     mask_path = os.path.splitext(dest_path)[0] + "_mask." + extension
     cv_write_all_path(mask, mask_path)
     
-def insert_th_in_rgb(img_obj, ir_path, dest_path, drone_model, extension):
+def insert_th_in_rgb(img_obj, ir_path, dest_path, drone_model, extension, undis=True):
+    if getattr(drone_model, 'lens_deformation', 0.0) != 0:
+        return insert_th_in_rgb_fast(img_obj, ir_path, dest_path, drone_model, extension, undis=undis)
     # read images
     cv_rgb = read_rgb_for_processing(img_obj)
     h_rgb, w_rgb = cv_rgb.shape[:2]

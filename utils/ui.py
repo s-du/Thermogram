@@ -1,11 +1,12 @@
 """Shared Qt presentation helpers used across Thermogram viewers and dialogs."""
 
 from contextlib import contextmanager
+from html import escape
 from itertools import count
 from math import floor
 
-from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
-from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPainterPathStroker, QPen, QTransform
+from PyQt6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer
+from PyQt6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPainterPath, QPainterPathStroker, QPen, QTransform
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -15,10 +16,34 @@ from PyQt6.QtWidgets import (
     QGraphicsPathItem,
     QGraphicsTextItem,
     QGraphicsView,
+    QToolButton,
+    QToolTip,
 )
+import resources as res
 
 MAGNIFIER_Z = 1000
 _LABEL_ORDER = count()
+
+
+class InfoTipButton(QToolButton):
+    """Compact guidance available on hover, click, or keyboard activation."""
+    def __init__(self, text, parent=None, *, name='More information'):
+        super().__init__(parent)
+        self.setIcon(QIcon(res.find('img/svg_icons/info.svg')))
+        size = max(16, min(24, self.fontMetrics().height()))
+        self.setIconSize(QSize(size, size))
+        self.setAutoRaise(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName(name)
+        self.set_info_text(text)
+        self.clicked.connect(self.show_info)
+
+    def set_info_text(self, text):
+        self.setAccessibleDescription(text)
+        self.setToolTip('<qt>' + escape(text).replace('\n', '<br>') + '</qt>')
+
+    def show_info(self):
+        QToolTip.showText(self.mapToGlobal(QPoint(0, self.height())), self.toolTip(), self)
 
 
 def screen_scaled_point_size(screen=None, base_size=10) -> int:

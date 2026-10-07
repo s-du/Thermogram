@@ -269,10 +269,15 @@ class ThermalResolutionTests(unittest.TestCase):
                     Path(model.rgb_xml_path).name,
                     "rgb_cam_calib_m5t_opencv.xml",
                 )
-                self.assertEqual(model.dim_undis_ir, (1270, 1015))
-                self.assertAlmostEqual(model.zoom, 2.36)
-                self.assertAlmostEqual(model.x_offset, 2.8)
-                self.assertAlmostEqual(model.y_offset, 24.6)
+                # The installed calibration can change; do not pin its ROI to
+                # a stale raster from an older XML calibration.
+                calibrated = CameraUndistorter(model.ir_xml_path)
+                _, expected_size = calibrated.undis(tt.cv_read_all_path('resources/img/M5T_IR.JPG'))
+                self.assertEqual(model.dim_undis_ir, expected_size)
+                self.assertAlmostEqual(model.zoom, 2.37590)
+                self.assertAlmostEqual(model.x_offset, -3.31)
+                self.assertAlmostEqual(model.y_offset, 18.00)
+                self.assertAlmostEqual(model.lens_deformation, .0075)
 
     def test_compute_delta_reads_complete_1280_raw(self):
         image_path = RUNTIME_DIR / "input.JPG"

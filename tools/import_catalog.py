@@ -46,6 +46,7 @@ class ImportSources:
     ir_folder: str = ''
     rgb_folder: str = ''
     zoom_folder: str = ''
+    include_subfolders: bool = False
 
     @property
     def project_folder(self):
@@ -524,12 +525,13 @@ def pair_captures(files, *, cross_folders=False, metadata_fallback=False, cancel
     return sorted(captures, key=lambda capture: (capture.primary.capture_time, capture.path.casefold()))
 
 
-def scan_folder(folder, recursive=True, cancelled=lambda: False, progress=lambda *_: None):
+def scan_folder(folder, recursive=False, cancelled=lambda: False, progress=lambda *_: None):
     return scan_sources(ImportSources(folder=str(folder)), recursive, cancelled, progress)
 
 
-def scan_sources(sources, recursive=True, cancelled=lambda: False, progress=lambda *_: None):
+def scan_sources(sources, recursive=None, cancelled=lambda: False, progress=lambda *_: None):
     sources.validate()
+    recursive = sources.include_subfolders if recursive is None else bool(recursive)
     folder = str(Path(sources.project_folder).resolve())
     paths, ignored = {}, set()
     for role, source in sources.roots:
