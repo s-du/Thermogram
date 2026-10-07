@@ -14,8 +14,8 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem
 
 from test_polyline_measurements import QtTests, SAMPLE
-from analytics_dialog import AnalyticsTableModel, AnalyticsFilterProxy, RECORD_ROLE, HistogramDialog
-from dialogs import Meas3dDialog, _area_display_surface
+from gui.analytics_dialog import AnalyticsTableModel, AnalyticsFilterProxy, RECORD_ROLE, HistogramDialog
+from gui.dialogs import Meas3dDialog, _area_display_surface
 from main import DroneIrWindow, POLYGON_MEAS_NAME
 from tools.analytics import (calculate_statistics, histogram_distribution, snapshot_measurements,
                              write_samples_csv, write_statistics_csv)
@@ -23,7 +23,7 @@ from tools.core import PolygonMeas, RectMeas, OrthoProcessedIm
 from tools.polygon_geometry import polygon_roi, validate_polygon
 from utils.annotations import measurement_items
 from utils.picture_navigation import ANNOTATIONS_ROLE, annotation_count
-from widgets import PhotoViewer
+from gui.widgets import PhotoViewer
 
 
 TRIANGLE = ((0, 0), (10, 0), (0, 10))

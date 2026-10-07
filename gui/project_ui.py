@@ -274,7 +274,7 @@ class ProjectController(QObject):
                 for annotation in getattr(image, field, []):
                     if kind == 'Spot':
                         points = [annotation.qpoint]
-                    elif kind in ('Polyline', 'Polygon'):
+                    elif kind in ('Polyline', 'Polygon', 'Segmentation'):
                         points = annotation.vertices
                     elif kind == 'Line':
                         points = [annotation.main_item.line().p1(), annotation.main_item.line().p2()]
@@ -298,6 +298,7 @@ class ProjectController(QObject):
         self.window.actionSave_project.setEnabled(enabled)
         self.window.actionSave_project_as.setEnabled(enabled)
         self.window.actionLoad_project.setEnabled(not self.busy)
+        self.window._sync_session_actions()
         name = Path(self.path).name if self.path else ('Untitled project' if self.tracked else '')
         self.window.setWindowTitle(f'{name + " — " if name else ""}{self.original_title}[*]')
         self.window.setWindowModified(self.modified_hint)

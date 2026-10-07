@@ -23,7 +23,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QMessageBox
 from PyQt6 import sip
 
-from import_dialog import FolderImportDialog, FolderScanWorker, ImportBuildWorker, ImportSourceDialog, StackThumbnailWorker
+from gui.import_dialog import FolderImportDialog, FolderScanWorker, ImportBuildWorker, ImportSourceDialog, StackThumbnailWorker
 from main import DroneIrWindow
 from tools import thermal_tools as tt
 from tools.core import ProcessedIm, read_dji_image
@@ -620,7 +620,7 @@ class ImportUiTests(unittest.TestCase):
     def setUp(self):
         # Import tests discard their synthetic sessions during fixture cleanup;
         # save/discard/cancel behaviour is covered in test_projects.py.
-        project_guard = patch('project_ui.ProjectController.confirm_discard', return_value=True)
+        project_guard = patch('gui.project_ui.ProjectController.confirm_discard', return_value=True)
         project_guard.start()
         self.addCleanup(project_guard.stop)
         self.captures = [capture('a/DJI_0001_T.JPG', capture_time='2026-10-01T12:34:56'),
@@ -659,7 +659,7 @@ class ImportUiTests(unittest.TestCase):
         self.addCleanup(review.close)
         self.assertTrue(review.recursive.isChecked())
         self.assertFalse(self.dialog.recursive.isChecked())
-        with patch('import_dialog.QThreadPool.globalInstance') as pool:
+        with patch('gui.import_dialog.QThreadPool.globalInstance') as pool:
             review.recursive.setChecked(False)
         worker = pool.return_value.start.call_args.args[0]
         self.assertFalse(worker.recursive)
@@ -753,7 +753,7 @@ class ImportUiTests(unittest.TestCase):
         worker.cancelled.set()
         received = []
         worker.signals.ready.connect(lambda *_: received.append(True))
-        with patch('import_dialog.scan_folder', return_value=original):
+        with patch('gui.import_dialog.scan_folder', return_value=original):
             worker.run()
         self.assertFalse(received)
 
@@ -839,7 +839,7 @@ class ImportUiTests(unittest.TestCase):
         dialog.accept()
         self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
         self.assertIn('does not exist', dialog.error_label.text())
-        with patch('import_dialog.QFileDialog.getExistingDirectory', return_value=''):
+        with patch('gui.import_dialog.QFileDialog.getExistingDirectory', return_value=''):
             dialog._browse(dialog.folder, 'Choose')
         self.assertEqual(dialog.folder.text(), 'missing/import/source')
         with tempfile.TemporaryDirectory(dir=RUNTIME) as folder:
@@ -891,8 +891,8 @@ class ImportUiTests(unittest.TestCase):
         received = []
         worker.signals.ready.connect(lambda _, result: received.append(result))
         result = ScanResult('ir', self.captures, 4)
-        with patch('import_dialog.scan_sources', return_value=result) as scan, \
-                patch('import_dialog.scan_folder', side_effect=AssertionError('Wrong layout')):
+        with patch('gui.import_dialog.scan_sources', return_value=result) as scan, \
+                patch('gui.import_dialog.scan_folder', side_effect=AssertionError('Wrong layout')):
             worker.run()
         self.assertIs(received[0], result)
         self.assertIs(scan.call_args.args[0], sources)

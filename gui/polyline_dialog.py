@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from dialogs import MeasLineDialog
+from gui.dialogs import MeasLineDialog
 from utils.ui import AnnotationLabel, ImageGraphicsView, make_cosmetic_pen
 
 

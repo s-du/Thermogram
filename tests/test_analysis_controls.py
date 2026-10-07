@@ -360,10 +360,11 @@ class AnalysisControlTests(QtTests):
             cases = [(self.window.action3D_temperature, fake_3d.run_viz_app)]
             for action, target in (
                 (self.window.actionCompose, 'main.dia.ImageFusionDialog'),
-                (self.window.actionCreate_edge_mix, 'edge_fusion_dialog.EdgeFusionDialog'),
+                (self.window.actionCreate_edge_mix, 'gui.edge_fusion_dialog.EdgeFusionDialog'),
                 (self.window.actionFind_maxima, 'main.dia.HotSpotDialog'),
                 (self.window.actionDetect_object, 'main.dia.DetectionDialog'),
                 (self.window.actionAnalytics, 'main.AnalyticsDialog'),
+                (self.window.actionSmart_segmentation, 'gui.smart_segmentation_dialog.SmartSegmentationDialog'),
             ):
                 factory = stack.enter_context(patch(target))
                 factory.return_value.exec.return_value = 0

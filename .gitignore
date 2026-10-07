@@ -19,7 +19,6 @@ dist/
 .pytest_cache/
 .coverage
 htmlcov/
-
 # Jupyter
 .ipynb_checkpoints/
 
@@ -45,6 +44,7 @@ Desktop.ini
 my_report*.docx
 thermogram.log
 inspiration/
+*.spec
 
 # Common export folders (if created by app)
 export/
@@ -52,9 +52,11 @@ exports/
 out/
 output/
 
-# Test runtime artifacts
+# Test + runtime artifacts
+tests/
 tests/_runtime/*
 !tests/_runtime/.gitkeep
 
 # AI related
 upcoming.MD
+models/

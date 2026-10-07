@@ -6,10 +6,10 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QLabel
 
 from test_polyline_measurements import QtTests
-from import_dialog import ImportSourceDialog, FolderImportDialog
+from gui.import_dialog import ImportSourceDialog, FolderImportDialog
 from tools.import_catalog import ScanResult
 from main import DroneIrWindow
-from project_ui import LocateSourcesDialog
+from gui.project_ui import LocateSourcesDialog
 from utils.ui import InfoTipButton
 
 

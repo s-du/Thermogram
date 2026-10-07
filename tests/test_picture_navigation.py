@@ -17,7 +17,7 @@ from PyQt6.QtGui import QImage, QPainter
 from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication, QAbstractItemView, QDialogButtonBox, QListView, QStyle, QStyleOptionViewItem
 
-from dialogs import DialogBatchExport
+from gui.dialogs import DialogBatchExport
 from main import DroneIrWindow
 from utils.picture_navigation import (
     ACTIVE_ROLE, ANNOTATIONS_ROLE, THUMBNAIL_ROLE, THUMBNAIL_STATE_ROLE,

@@ -1,10 +1,11 @@
+"""Thermogram graphical interface module."""
 from PyQt6.QtCore import *  # Changed from PySide6.QtCore
 from PyQt6.QtGui import *  # Changed from PySide6.QtGui
 from PyQt6.QtWidgets import *  # Changed from PySide6.QtWidgets
 from PyQt6.QtSvg import QSvgRenderer
 
 from PIL import Image
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.colors import to_hex
 from matplotlib import cm, colormaps as mpl_colormaps
@@ -27,7 +28,7 @@ from utils.ui import (
     screen_scaled_point_size,
 )
 
-SCRIPT_DIRECTORY = os.path.dirname(os.path.abspath(__file__))
+# UI layouts and assets are resolved through utils.config and resources.
 _LEGEND_FONT_FAMILY = None
 
 
@@ -527,8 +528,11 @@ def QPixmapToArray(pixmap):
 
 # DUAL IMAGE VIEWER
 class DualViewer(QWidget):
+    imagesChanged = pyqtSignal(bool)
+
     def __init__(self):
         super().__init__()
+        self._has_images = False
 
         # Horizontal legends sit below both images. Vertical legends sit to
         # the left of the left image. Neither orientation covers image pixels.
@@ -767,6 +771,11 @@ class DualViewer(QWidget):
         self._base_transform1 = QTransform()
         self._base_transform2 = QTransform()
         self._pan_source = None
+        self._has_images = False
+        self.imagesChanged.emit(False)
+
+    def has_images(self):
+        return self._has_images
 
     @staticmethod
     def _load_display_image(image_path, max_dim=2048, processing="color"):
@@ -855,6 +864,8 @@ class DualViewer(QWidget):
         if previous_focus is not None:
             self._zoom_at(self.view1, self.view1.viewport().rect().center(), previous_zoom)
             self._sync_focus(previous_focus)
+        self._has_images = not pixmap1.isNull() or not pixmap2.isNull()
+        self.imagesChanged.emit(self._has_images)
 
     def _zoom_at(self, source_view, viewport_position, zoom_factor):
         if source_view not in (self.view1, self.view2):
@@ -1101,6 +1112,7 @@ class MagnifyingGlass(QGraphicsEllipseItem):
 
 class PhotoViewer(QGraphicsView):
     photoClicked = pyqtSignal(QPoint)
+    photoChanged = pyqtSignal(bool)
     endDrawing_brush_meas = pyqtSignal(int)
     endDrawing_rect_meas = pyqtSignal(QGraphicsRectItem)
     endDrawing_point_meas = pyqtSignal(QPointF)
@@ -1630,6 +1642,7 @@ class PhotoViewer(QGraphicsView):
                 self.magnifying_glass.hide()
             self.right_mouse_pressed = False
         # self.fitInView()
+        self.photoChanged.emit(not self._empty)
 
     def get_current_image(self):
         return self.active_image
@@ -2093,3 +2106,4 @@ class PhotoViewer(QGraphicsView):
         self._empty = True
         self._zoom = 0
         self.scene_image = QImage()
+        self.photoChanged.emit(False)

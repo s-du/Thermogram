@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from test_polyline_measurements import QtTests, SAMPLE
-from dialogs import AlignmentDialog, PointToPointAlignmentDialog
+from gui.dialogs import AlignmentDialog, PointToPointAlignmentDialog
 from tools import alignment as geometry, thermal_tools as tt, project_store as store
 from tools.core import DroneModel, CameraUndistorter, ProcessedIm
 from tools.processing_cache import ProcessingCache
@@ -182,7 +182,7 @@ class LensAlignmentTests(QtTests):
         rgb = np.full((300, 400, 3), 80, np.uint8)
         ir = np.full((120, 160, 3), 80, np.uint8)
         params = settings(.12)
-        with tempfile.TemporaryDirectory() as folder, patch('dialogs.copyfile'), \
+        with tempfile.TemporaryDirectory() as folder, patch('gui.dialogs.copyfile'), \
              patch.object(tt, 'prepare_alignment_ir'), patch.object(tt, 'cv_write_all_path'), \
              patch.object(tt, 'read_rgb_for_processing', return_value=rgb), \
              patch.object(tt, 'cv_read_all_path', return_value=ir):

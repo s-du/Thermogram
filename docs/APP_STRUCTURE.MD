@@ -9,14 +9,11 @@ This repository is a **desktop GUI application** (PyQt6) for processing DJI ther
   - Defines `DroneIrWindow(QMainWindow)` which wires UI actions to processing/export/report functionality.
   - Orchestrates loading datasets, maintaining the current `ProcessedIm`, and updating the viewers.
 
-- **`main.spec`**
-  - PyInstaller spec (build packaging).
-
-- **`dialogs.py`**
+- **`gui/dialogs.py`**
   - GUI dialogs (measurement dialogs, fusion/overlay dialogs, hotspot detection, alignment UI, etc.).
   - Many dialogs delegate heavy image work to `tools.thermal_tools`.
 
-- **`widgets.py`**
+- **`gui/widgets.py`**
   - Custom PyQt6 widgets used by the main window and dialogs.
   - Key widgets:
     - `PhotoViewer`: main image canvas that supports drawing measurements and showing overlays.
@@ -24,6 +21,27 @@ This repository is a **desktop GUI application** (PyQt6) for processing DJI ther
     - `QRangeSlider`: double-ended slider used for temperature range selection.
 
 ## Core packages
+
+### `gui/` (presentation and interaction)
+Only `main.py` stays at the repository root. The `gui` package contains reusable
+viewers and dialogs; importing the package itself does not initialize the GUI.
+
+- `dialogs.py`: shared alignment, measurements, overlay, export, and settings dialogs.
+- `widgets.py`: image viewers, legends, sliders, and annotation interactions.
+- `import_dialog.py`: source selection and folder review.
+- `analytics_dialog.py`: annotation analytics, filtering, and histograms.
+- `edge_fusion_dialog.py`: interactive edge-fusion workshop.
+- `polyline_dialog.py`: segmented temperature-profile measurements.
+- `drone_catalogue_dialog.py`: sensor, optics, and wide-camera alignment reference.
+- `project_ui.py`: save/load, recent projects, and source relocation UI.
+- `smart_segmentation_dialog.py`: background SAM2 box-prompt workshop on IR/RGB.
+
+`tools/smart_segmentation.py` owns lazy model inference and calibrated mask
+mapping. `tools.core.SmartSegMeas` retains the exact native thermal mask and
+provides the same area-measurement interfaces as polygons.
+
+Designer layouts remain in `ui/`, resolved through `utils.config.config.UI_DIR`
+or its repository base directory, independently of the Python module location.
 
 ### `tools/` (processing + core domain objects)
 This folder contains most of the application’s “business logic”.
@@ -52,7 +70,7 @@ This folder contains most of the application’s “business logic”.
   - Word report generation using `python-docx`.
   - Adds images and measurement summaries (tables) into structured sections.
 
-- **`tools/thermal_3d.py`**
+- **`tools/thermal_3d_refactored.py`**
   - 3D visualization utilities (Open3D-based), used for voxel/surface-like views.
 
 - **`tools/thermal_parser.py`**
@@ -63,6 +81,10 @@ This folder contains most of the application’s “business logic”.
   - AI-related helpers (e.g., object detection/segmentation integrations), consumed from dialogs and/or the main window.
 
 ### `utils/` (config + logging + exceptions)
+- **`utils/toolbar.py`**
+  - Main toolbar's icon-only presentation, section headers, accessible tooltips and category colors.
+  - Theme-aware, cached SVG rendering with fractional/high-DPI Qt compatibility.
+
 - **`utils/config.py`**
   - Strongly-typed app settings via Pydantic:
     - `AppConfig`: app constants (folder names, UI paths, view/legend labels).
@@ -106,7 +128,7 @@ This folder contains most of the application’s “business logic”.
 
 ### 4) Visualization
 - `tools.thermal_tools.process_raw_data()` maps float temperatures to a colormap.
-- `widgets.PhotoViewer` displays the resulting pixmap and manages measurement drawing.
+- `gui.widgets.PhotoViewer` displays the resulting pixmap and manages measurement drawing.
 - Optional overlays (edge overlays, picture-in-picture) are composed in `tools.thermal_tools` and/or dialogs.
 
 ### 5) Measurements
@@ -125,4 +147,6 @@ This folder contains most of the application’s “business logic”.
 - **State ownership:** `DroneIrWindow` owns the active dataset list (`self.images`) and active image index; each `ProcessedIm` owns its own measurements/settings.
 
 ## Tests
-There are currently ad-hoc test scripts (e.g., `test_*.py`) in the repo root. These are intended to be moved into a dedicated `tests/` folder.
+Regression tests live in `tests/`. Run `python -m unittest discover -s tests -v`
+from the repository root. Generated previews and benchmarks live under
+`tests/_runtime/` and are not application entry points.

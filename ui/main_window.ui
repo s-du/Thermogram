@@ -297,7 +297,7 @@
     <string>toolBar</string>
    </property>
    <property name="toolButtonStyle">
-    <enum>Qt::ToolButtonTextBesideIcon</enum>
+    <enum>Qt::ToolButtonIconOnly</enum>
    </property>
    <attribute name="toolBarArea">
     <enum>TopToolBarArea</enum>
@@ -313,12 +313,12 @@
    <addaction name="actionSpot_meas"/>
    <addaction name="actionLine_meas"/>
    <addaction name="actionPolyline_meas"/>
+   <addaction name="actionDetect_object"/>
    <addaction name="separator"/>
    <addaction name="actionCompose"/>
    <addaction name="actionCreate_edge_mix"/>
    <addaction name="action3D_temperature"/>
    <addaction name="actionFind_maxima"/>
-   <addaction name="actionDetect_object"/>
    <addaction name="separator"/>
    <addaction name="actionSave_Image"/>
    <addaction name="actionProcess_all"/>

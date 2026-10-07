@@ -25,14 +25,14 @@ IMAGE_FIELDS = ('colormap', 'n_colors', 'user_lim_col_low', 'user_lim_col_high',
                 'thermal_param', 'zoom', 'x_offset', 'y_offset', 'lens_deformation', 'extend', 'correct_rgb_distortion',
                 'dim_undis_ir', 'tmin', 'tmax', 'tmin_shown', 'tmax_shown', 'include_in_report',
                 'remarks', 'measurement_category_visibility', 'source_metadata', 'nb_custom_imgs',
-                'nb_meas_point', 'nb_meas_line', 'nb_meas_polyline', 'nb_meas_rect', 'nb_meas_polygon')
+                'nb_meas_point', 'nb_meas_line', 'nb_meas_polyline', 'nb_meas_rect', 'nb_meas_polygon', 'nb_meas_segmentation')
 ANNOTATIONS = {'Spot': 'meas_point_list', 'Line': 'meas_line_list', 'Polyline': 'meas_polyline_list',
-               'Rectangle': 'meas_rect_list', 'Polygon': 'meas_polygon_list'}
+               'Rectangle': 'meas_rect_list', 'Polygon': 'meas_polygon_list', 'Segmentation': 'meas_segmentation_list'}
 ANNOTATION_FIELDS = ('name', 'visible', 'temp', 'tmin', 'tmax', 'tmean', 'tstd', 'area',
                      '_scale_x', '_scale_y', '_scene_scale', '_raw_roi_origin', 'has_rgb',
-                     'total_length', 'vertex_count')
+                     'total_length', 'vertex_count', 'segmentation_origin', 'segmentation_shape', 'segmentation_metadata')
 ANNOTATION_ARRAYS = ('data_roi', 'sample_points', 'sample_distances', 'vertex_indices', 'raw_vertices',
-                     'vertex_distances', 'local_maxima', 'local_minima', 'region_mask')
+                     'vertex_distances', 'local_maxima', 'local_minima', 'region_mask', 'segmentation_mask')
 CAMERA_FIELDS = ('name', 'zoom', 'x_offset', 'y_offset', 'lens_deformation', 'extend', 'dim_undis_ir', 'aspect_factor',
                  'alignment_reference_size', 'K_ir', 'd_ir')
 MAX_MEMBER = 2 * 1024 ** 3
@@ -151,7 +151,7 @@ def snapshot_images(images, destination, session=None):
                                               for key in ANNOTATION_FIELDS if hasattr(annotation, key)}, 'arrays': {}}
                 if kind == 'Spot':
                     points = [annotation.qpoint]
-                elif kind in ('Polyline', 'Polygon'):
+                elif kind in ('Polyline', 'Polygon', 'Segmentation'):
                     points = annotation.vertices
                 elif kind == 'Line':
                     points = [annotation.main_item.line().p1(), annotation.main_item.line().p2()]
@@ -316,7 +316,7 @@ def _validate_manifest(manifest):
                     or len(points) > 10000 or expected is not None and len(points) != expected
                     or annotation['kind'] == 'Polyline' and len(points) < 2):
                 raise ValueError('Invalid measurement geometry')
-            if annotation['kind'] == 'Polygon':
+            if annotation['kind'] in ('Polygon', 'Segmentation'):
                 from tools.polygon_geometry import validate_polygon
                 validate_polygon(points)
     if len({bool(image.get('ortho')) for image in images}) != 1:
@@ -417,7 +417,7 @@ def _validate_assets(manifest, arrays, assets):
             samples = arrays.get(annotation.get('arrays', {}).get('data_roi'))
             if annotation['kind'] != 'Spot' and (samples is None or not samples.size):
                 raise ValueError('Measurement temperature samples are missing')
-            if samples is not None and samples.ndim != (2 if annotation['kind'] in ('Polygon', 'Rectangle') else 1):
+            if samples is not None and samples.ndim != (2 if annotation['kind'] in ('Polygon', 'Rectangle', 'Segmentation') else 1):
                 raise ValueError('Invalid measurement sample dimensions')
             if annotation['kind'] in ('Line', 'Polyline'):
                 for key in ('local_maxima', 'local_minima', 'vertex_indices'):
@@ -430,10 +430,23 @@ def _validate_assets(manifest, arrays, assets):
                     raise ValueError('Invalid profile sample coordinates')
                 if annotation['kind'] == 'Polyline' and points is None:
                     raise ValueError('Polyline sample coordinates are missing')
-            if annotation['kind'] == 'Polygon':
+            if annotation['kind'] in ('Polygon', 'Segmentation'):
                 mask = arrays.get(annotation['arrays'].get('region_mask'))
                 if mask is None or mask.shape != samples.shape:
                     raise ValueError('Invalid polygon region mask')
+            if annotation['kind'] == 'Segmentation':
+                mask = arrays.get(annotation['arrays'].get('segmentation_mask'))
+                state = annotation['state']
+                origin = np.asarray(state.get('segmentation_origin'), dtype=float)
+                shape = np.asarray(state.get('segmentation_shape'), dtype=float)
+                if (mask is None or mask.dtype.kind != 'b' or mask.ndim != 2 or not mask.any()
+                        or mask.shape != samples.shape or not np.array_equal(mask, arrays[annotation['arrays']['region_mask']])
+                        or origin.shape != (2,) or shape.shape != (2,) or not np.isfinite(origin).all()
+                        or not np.isfinite(shape).all() or np.any(origin < 0) or np.any(shape <= 0)
+                        or np.any(origin != np.floor(origin)) or np.any(shape != np.floor(shape))
+                        or origin[0] + mask.shape[1] > shape[1] or origin[1] + mask.shape[0] > shape[0]
+                        or not isinstance(state.get('segmentation_metadata', {}), dict)):
+                    raise ValueError('Invalid native segmentation mask')
 
 
 def prepare_images(contents, project_path, overrides=None, cancelled=lambda: False):
@@ -509,7 +522,7 @@ def restore_annotations(image, entry, arrays):
     from PyQt6.QtCore import QLineF, QPointF, QRectF
     from PyQt6.QtGui import QPainterPath
     from PyQt6.QtWidgets import QGraphicsLineItem, QGraphicsPathItem, QGraphicsRectItem
-    from tools.core import PointMeas, LineMeas, PolylineMeas, RectMeas, PolygonMeas
+    from tools.core import PointMeas, LineMeas, PolylineMeas, RectMeas, PolygonMeas, SmartSegMeas
     for item in entry.get('annotations', []):
         points = [QPointF(*point) for point in item['points']]
         kind = item['kind']
@@ -523,7 +536,8 @@ def restore_annotations(image, entry, arrays):
             path = QPainterPath(points[0])
             for point in points[1:]:
                 path.lineTo(point)
-            annotation = (PolygonMeas if kind == 'Polygon' else PolylineMeas)(QGraphicsPathItem(path), points)
+            cls = SmartSegMeas if kind == 'Segmentation' else PolygonMeas if kind == 'Polygon' else PolylineMeas
+            annotation = cls(QGraphicsPathItem(path), points)
         for key in ANNOTATION_FIELDS:
             if key in item['state']:
                 value = item['state'][key]

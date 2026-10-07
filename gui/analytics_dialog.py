@@ -32,7 +32,7 @@ RECORD_ROLE = VALUE_ROLE + 1
 COLUMNS = ('Picture', 'Annotation', 'Type', 'Pixels', 'Sample shape', 'Average',
            'Minimum', 'Maximum', 'Std. deviation')
 NUMERIC_COLUMNS = {3, 5, 6, 7, 8}
-ICONS = {'Spot': 'point.svg', 'Line': 'line.svg', 'Polyline': 'polyline.svg', 'Rectangle': 'rectangle.svg', 'Polygon': 'polygon.svg'}
+ICONS = {'Spot': 'point.svg', 'Line': 'line.svg', 'Polyline': 'polyline.svg', 'Rectangle': 'rectangle.svg', 'Polygon': 'polygon.svg', 'Segmentation': 'smart_segmentation.svg'}
 SERIES_COLORS = ('#0072b2', '#d55e00', '#009e73', '#cc79a7', '#e69f00', '#56b4e9',
                  '#8c564b', '#6f4c9b', '#7f7f7f', '#bcbd22')
 

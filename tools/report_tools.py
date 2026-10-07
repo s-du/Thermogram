@@ -547,7 +547,8 @@ def create_word_report(
         all_rect_measurements = []
         for img_idx, img in enumerate(processed_images):
             pim = img if isinstance(img, ProcessedIm) else img
-            areas = list(getattr(pim, 'meas_rect_list', [])) + list(getattr(pim, 'meas_polygon_list', []))
+            areas = (list(getattr(pim, 'meas_rect_list', [])) + list(getattr(pim, 'meas_polygon_list', []))
+                     + list(getattr(pim, 'meas_segmentation_list', [])))
             if areas:
                 for rect in areas:
                     if hasattr(rect, 'tmax') and hasattr(rect, 'tmin'):
@@ -842,6 +843,9 @@ def create_word_report(
                                       style_template=tpl, annotation_type='polyline')
         if getattr(pim, 'meas_polygon_list', []):
             add_table_from_annotations(doc, pim.meas_polygon_list, title="Polygon Area Measurements",
+                                      style_template=tpl, annotation_type='polygon')
+        if getattr(pim, 'meas_segmentation_list', []):
+            add_table_from_annotations(doc, pim.meas_segmentation_list, title="Smart Segmentation Measurements",
                                       style_template=tpl, annotation_type='polygon')
         doc.add_page_break()
 

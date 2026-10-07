@@ -27,9 +27,9 @@ for function_name in ("info", "error", "debug", "warning"):
     setattr(logger_stub, function_name, lambda *_args, **_kwargs: None)
 sys.modules.setdefault("utils.logger", logger_stub)
 
-from dialogs import DialogBatchExport, MeasLineDialog, PointToPointAlignmentDialog
+from gui.dialogs import DialogBatchExport, MeasLineDialog, PointToPointAlignmentDialog
 from utils.config import config
-from widgets import (
+from gui.widgets import (
     DualViewer,
     PhotoViewer,
     FullRGBPreviewWorker,
@@ -311,7 +311,7 @@ class UiConsistencyTests(unittest.TestCase):
                     self.assertEqual(pool.start.call_count, 2)
                     last_worker = pool.start.call_args.args[0]
                     self.assertEqual(last_worker.mode, "sobel")
-                    with patch("widgets.tt.full_rgb_crop", return_value="full_crop") as full_crop:
+                    with patch("gui.widgets.tt.full_rgb_crop", return_value="full_crop") as full_crop:
                         with patch.object(DualViewer, "_load_display_image", return_value=full_image) as load_image:
                             last_worker.run()
                     full_crop.assert_called_once()
@@ -329,8 +329,8 @@ class UiConsistencyTests(unittest.TestCase):
                 received = []
                 worker = FullRGBPreviewWorker(SimpleNamespace(), mode)
                 worker.signals.ready.connect(received.append)
-                with patch("widgets.tt.full_rgb_crop", return_value=rgb):
-                    with patch("widgets.tt.cv_read_all_path", return_value=rgb):
+                with patch("gui.widgets.tt.full_rgb_crop", return_value=rgb):
+                    with patch("gui.widgets.tt.cv_read_all_path", return_value=rgb):
                         worker.run()
                 self.assertEqual(len(received), 1)
                 self.assertEqual(received[0].width(), 2400)

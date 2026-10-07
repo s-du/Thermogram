@@ -11,8 +11,8 @@ from PyQt6.QtWidgets import QLabel
 from test_polyline_measurements import QtTests, SAMPLE
 from test_import_catalog import capture, photo
 from main import DroneIrWindow
-from import_dialog import FolderImportDialog
-from drone_catalogue_dialog import DroneCatalogueDialog, local_details, calibration_details
+from gui.import_dialog import FolderImportDialog
+from gui.drone_catalogue_dialog import DroneCatalogueDialog, local_details, calibration_details
 from tools.drone_catalogue import DRONES, AlignmentDefaults, drone_entry
 from tools.core import CameraUndistorter, DroneModel, ProcessedIm
 from tools.import_catalog import ScanResult, build_processed_images, NATIVE_IR
@@ -71,7 +71,7 @@ class DroneCatalogueTests(QtTests):
     def test_catalogue_header_only_cached_and_read_only(self):
         with patch('tools.core.read_dji_image', side_effect=AssertionError('SDK')), \
              patch('tools.core.cv_read_all_path', side_effect=AssertionError('Image decode')), \
-             patch('drone_catalogue_dialog.local_details', wraps=local_details) as read:
+             patch('gui.drone_catalogue_dialog.local_details', wraps=local_details) as read:
             dialog = self.dialog(initial_model='M5T')
             self.assertEqual(read.call_count, 1)
             dialog.models.setCurrentRow(0)
@@ -87,7 +87,7 @@ class DroneCatalogueTests(QtTests):
         missing = calibration_details('other/nonexistent_calibration.xml')
         self.assertIsNone(missing['size'])
         self.assertIn('Unavailable', dict(missing['rows'])['Status'])
-        with patch('drone_catalogue_dialog.Image.open', side_effect=FileNotFoundError):
+        with patch('gui.drone_catalogue_dialog.Image.open', side_effect=FileNotFoundError):
             fallback = local_details(drone_entry('M5T'))
         self.assertEqual(fallback['reference'], fallback['rgb']['size'])
         self.assertIn('fallback', fallback['reference_note'])
@@ -113,13 +113,13 @@ class DroneCatalogueTests(QtTests):
         self.addCleanup(window.close)
         self.assertIn(window.actionDrone_catalogue, window.menuSettings.actions())
         self.assertTrue(window.actionDrone_catalogue.isEnabled())
-        with patch('drone_catalogue_dialog.DroneCatalogueDialog') as dialog:
+        with patch('gui.drone_catalogue_dialog.DroneCatalogueDialog') as dialog:
             window.actionDrone_catalogue.trigger()
             dialog.assert_called_once_with(parent=window, initial_model=None)
             dialog.return_value.exec.assert_called_once()
         model = DroneModel('M5TS')
         window.work_image = ProcessedIm(SAMPLE, '', '', None, model, delayed_compute=True)
-        with patch('drone_catalogue_dialog.DroneCatalogueDialog') as dialog, \
+        with patch('gui.drone_catalogue_dialog.DroneCatalogueDialog') as dialog, \
              patch.object(window.project, 'mark_dirty') as dirty:
             window.open_drone_catalogue()
             dialog.assert_called_once_with(parent=window, initial_model='M5TS')

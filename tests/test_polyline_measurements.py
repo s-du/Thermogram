@@ -19,10 +19,10 @@ from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication, QGraphicsItem, QGraphicsLineItem, QGraphicsPathItem, QGraphicsScene
 
 from main import DroneIrWindow, LINE_MEAS_NAME, POLYLINE_MEAS_NAME
-from polyline_dialog import PolylineMeasurementDialog
+from gui.polyline_dialog import PolylineMeasurementDialog
 from tools.core import LineMeas, OrthoProcessedIm, PolylineMeas
 from utils.picture_navigation import ANNOTATIONS_ROLE, annotation_count
-from widgets import PhotoViewer
+from gui.widgets import PhotoViewer
 
 SAMPLE = str(Path('resources/img/M5T_IR.JPG').resolve())
 

@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-import widgets as wid
+from gui import widgets as wid
 from tools import thermal_tools as tt
 from tools.edge_fusion import (
     ALGORITHMS, BLEND_MODES, EDGE_COLORS, POSTPROCESSORS, PREPROCESSORS, PRESET_NAMES,

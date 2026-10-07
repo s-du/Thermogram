@@ -16,6 +16,7 @@ def refresh_measurement_data(image, temp_unit='C'):
         ('meas_point_list', 'Spot'), ('meas_line_list', 'Line'),
         ('meas_polyline_list', 'Polyline'), ('meas_rect_list', 'Rectangle'),
         ('meas_polygon_list', 'Polygon'),
+        ('meas_segmentation_list', 'Polygon'),
     ):
         for annotation in getattr(image, field, []):
             updated = copy(annotation)

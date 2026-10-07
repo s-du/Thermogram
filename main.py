@@ -13,6 +13,12 @@ TODO:
 
 """
 
+# Windows must initialize PyTorch's optional native runtime before Qt. Loading
+# the SAM2 model remains lazy; a missing/broken optional runtime never prevents
+# the rest of the application from starting.
+from utils.native_runtime import preload_optional_torch
+preload_optional_torch()
+
 # Qt imports
 from PyQt6.QtGui import *  # modified from PySide6.QtGui to PyQt6.QtGui
 from PyQt6.QtWidgets import *  # modified from PySide6.QtWidgets to PyQt6.QtWidgets
@@ -38,11 +44,11 @@ import matplotlib.colors as mpl_colors
 from matplotlib import colormaps as mpl_colormaps
 
 # Custom libraries
-import widgets as wid
+from gui import widgets as wid
 import resources as res
-import dialogs as dia
-from import_dialog import FolderImportDialog, ImportBuildWorker, ImportSourceDialog
-from analytics_dialog import AnalyticsDialog
+from gui import dialogs as dia
+from gui.import_dialog import FolderImportDialog, ImportBuildWorker, ImportSourceDialog
+from gui.analytics_dialog import AnalyticsDialog
 
 from tools import thermal_tools as tt
 from tools.report_tools import create_word_report
@@ -50,12 +56,13 @@ from utils.config import config, thermal_config
 from utils.logger import info, error, debug, warning
 from utils.exceptions import ThermogramError, FileOperationError
 from utils.ui import annotation_export_layout, apply_application_font
+from utils.toolbar import configure_main_toolbar
 from utils.picture_navigation import PictureNavigationWidget
 from utils.annotations import measurement_items
 from tools.import_catalog import compact_image_metadata
 from tools.processing_cache import cache_for_image
 from utils.background import LatestJobRunner
-from project_ui import ProjectController
+from gui.project_ui import ProjectController
 from tools.project_store import ensure_annotation_items
 
 
@@ -98,10 +105,12 @@ POINT_MEAS_NAME = config.POINT_MEAS_NAME
 LINE_MEAS_NAME = config.LINE_MEAS_NAME
 POLYLINE_MEAS_NAME = config.POLYLINE_MEAS_NAME
 POLYGON_MEAS_NAME = config.POLYGON_MEAS_NAME
+SEGMENTATION_MEAS_NAME = config.SEGMENTATION_MEAS_NAME
 MEASUREMENT_FIELDS = {
     RECT_MEAS_NAME: 'meas_rect_list', POINT_MEAS_NAME: 'meas_point_list',
     LINE_MEAS_NAME: 'meas_line_list', POLYLINE_MEAS_NAME: 'meas_polyline_list',
     POLYGON_MEAS_NAME: 'meas_polygon_list',
+    SEGMENTATION_MEAS_NAME: 'meas_segmentation_list',
 }
 
 VIEWS = config.VIEWS
@@ -327,6 +336,7 @@ class DroneIrWindow(QMainWindow):
             self._setup_picture_navigation()
             self._setup_polygon_action()
             self._setup_analytics_action()
+            self._setup_smart_segmentation_action()
 
             # Set up range slider
             self.range_slider = wid.QRangeSlider(tt.COLORMAPS[0])
@@ -372,6 +382,12 @@ class DroneIrWindow(QMainWindow):
             self.pushButton_delete_polygons.setToolTip('Delete all polygon measurements')
             self.pushButton_delete_polygons.setEnabled(False)
             self.horizontalLayout_16.addWidget(self.pushButton_delete_polygons)
+            self.pushButton_delete_segmentations = QPushButton(self)
+            self.pushButton_delete_segmentations.setFixedSize(32, 32)
+            self.pushButton_delete_segmentations.setIconSize(QSize(22, 22))
+            self.pushButton_delete_segmentations.setToolTip('Delete all smart segmentation measurements')
+            self.pushButton_delete_segmentations.setEnabled(False)
+            self.horizontalLayout_16.addWidget(self.pushButton_delete_segmentations)
             self.pushButton_hide_markers = QPushButton(self)
             self.pushButton_hide_markers.setObjectName('pushButton_hide_markers')
             self.pushButton_hide_markers.setFixedSize(32, 32)
@@ -466,6 +482,69 @@ class DroneIrWindow(QMainWindow):
         self.actionPolygon_meas.setToolTip('Measure a polygon area: left-click vertices, right-click to close')
         actions = self.toolBar.actions()
         self.toolBar.insertAction(actions[actions.index(self.actionPolyline_meas) + 1], self.actionPolygon_meas)
+
+    def _setup_smart_segmentation_action(self):
+        self.actionSmart_segmentation = QAction('Smart segmentation', self)
+        self.actionSmart_segmentation.setObjectName('actionSmart_segmentation')
+        self.actionSmart_segmentation.setToolTip('SAM2 box segmentation on IR or RGB wide · creates a thermal area measurement')
+        self.actionSmart_segmentation.setEnabled(False)
+        self.toolBar.insertAction(self.actionAnalytics, self.actionSmart_segmentation)
+
+    @analysis_tool_status('Smart segmentation')
+    def smart_segmentation(self, _checked=False):
+        if self.work_image is None or self.work_image.raw_data_undis is None:
+            return
+        from gui.smart_segmentation_dialog import SmartSegmentationDialog
+        image = self.work_image
+        # The segmentation dialog always uses thermal pixels, even when invoked
+        # from RGB/PiP/custom views. Never feed an overlay or annotation render.
+        dialog = SmartSegmentationDialog(image, None, self)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted and dialog.result is not None:
+                if self.work_image is image and image in self.images:
+                    self.add_smart_segmentation(dialog.result)
+        finally:
+            dialog.deleteLater()
+
+    def add_smart_segmentation(self, result):
+        self.tabWidget.setCurrentIndex(0)
+        self.comboBox_view.setCurrentIndex(0)
+        self.update_img_preview(synchronous=True)
+        pixels = self._preview_buffer
+        if pixels is None:
+            pixels = tt.cv_read_all_path(self.dest_path_post)
+        if pixels is None or tuple(self.work_image.raw_data_undis.shape) != tuple(result.thermal_shape):
+            raise ValueError('The thermal image changed while segmentation was running')
+        height, width = pixels.shape[:2]
+        ih, iw = result.thermal_shape
+        points = [QPointF(x * width / iw, y * height / ih) for x, y in result.vertices]
+        path = QPainterPath(points[0])
+        for point in points[1:]:
+            path.lineTo(point)
+        path.closeSubpath()
+        path_item = QGraphicsPathItem(path)
+        path_item.setPen(self.viewer.pen_meas)
+        annotation = tt.SmartSegMeas(path_item, points)
+        annotation.segmentation_mask = result.mask.copy()
+        annotation.segmentation_origin = result.origin
+        annotation.segmentation_shape = result.thermal_shape
+        annotation.segmentation_metadata = dict(result.metadata)
+        annotation.has_rgb = False
+        roi_ir, _ = annotation.compute_data(annotation.get_coord_from_item(annotation.main_item),
+                                             self.work_image.raw_data_undis, '', pixels)
+        annotation.has_rgb = self.has_rgb
+        annotation.compute_highlights(self.temp_unit)
+        annotation.create_items(self.temp_unit)
+        image = self.work_image
+        image.nb_meas_segmentation = getattr(image, 'nb_meas_segmentation', 0) + 1
+        annotation.name = f'segmentation_measure_{image.nb_meas_segmentation}'
+        if not hasattr(image, 'meas_segmentation_list'):
+            image.meas_segmentation_list = []
+        image.meas_segmentation_list.append(annotation)
+        # Return to the thermal viewer: the new geometry lives in IR coordinates.
+        self.retrace_items()
+        self.select_annotation(annotation)
+        self._show_rectangle_measurement(annotation, roi_ir, pixels.shape[:2])
 
     def _setup_analytics_action(self):
         self.actionAnalytics = QAction('Analytics', self)
@@ -840,6 +919,7 @@ class DroneIrWindow(QMainWindow):
             self.actionPolyline_meas.triggered.connect(self.polyline_meas)
             self.actionPolygon_meas.triggered.connect(self.polygon_meas)
             self.actionAnalytics.triggered.connect(self.show_analytics)
+            self.actionSmart_segmentation.triggered.connect(self.smart_segmentation)
             self.actionHand_selector.triggered.connect(self.hand_pan)
             self.action3D_temperature.triggered.connect(self.show_viz_threed)
             self.actionFind_maxima.triggered.connect(self.find_maxima)
@@ -870,6 +950,8 @@ class DroneIrWindow(QMainWindow):
             self.viewer.toolHint.connect(lambda text: self.update_progress(text=text))
             self.viewer.toolCancelled.connect(self.hand_pan)
             self.viewer.annotationClicked.connect(self.select_annotation)
+            self.viewer.photoChanged.connect(self._sync_session_actions)
+            self.dual_viewer.imagesChanged.connect(self._sync_session_actions)
 
             # PushButtons
             self.pushButton_left.clicked.connect(lambda: self.update_img_to_preview('minus'))
@@ -884,6 +966,7 @@ class DroneIrWindow(QMainWindow):
             self.pushButton_delete_lines.clicked.connect(lambda: self.remove_annotations('line'))
             self.pushButton_delete_polylines.clicked.connect(lambda: self.remove_annotations('polyline'))
             self.pushButton_delete_polygons.clicked.connect(lambda: self.remove_annotations('polygon'))
+            self.pushButton_delete_segmentations.clicked.connect(lambda: self.remove_annotations('segmentation'))
             self.pushButton_delete_area.clicked.connect(lambda: self.remove_annotations('area'))
             self.pushButton_reset_range.clicked.connect(self.reset_temp_range)
             self.pushButton_heatflow.clicked.connect(self.viz_heatflow)
@@ -1319,7 +1402,7 @@ class DroneIrWindow(QMainWindow):
         Opens a dialog to create a custom color palette and adds it to the available palettes.
         The user can define color steps and preview the palette before saving it.
         """
-        from dialogs import CustomPaletteDialog
+        from gui.dialogs import CustomPaletteDialog
         import matplotlib.colors as mcol
         import numpy as np
 
@@ -1465,6 +1548,8 @@ class DroneIrWindow(QMainWindow):
                   dia.Meas3dDialog_simple(annotation, temp_unit=self.temp_unit))
         if polygon:
             dialog.setWindowTitle('Polygon Area Measurement')
+        if isinstance(annotation, tt.SmartSegMeas):
+            dialog.setWindowTitle('Smart Segmentation Area Measurement')
         if self.has_rgb:
             key = tt.rgb_cache_key(image)
             key_points = annotation.vertices if polygon else coords
@@ -1476,7 +1561,8 @@ class DroneIrWindow(QMainWindow):
             blank.fill(self.palette().window().color())
             dialog.dual_view.load_images_from_pixmaps(blank, thermal)
             def apply_roi(rgb):
-                field = 'meas_polygon_list' if polygon else 'meas_rect_list'
+                field = ('meas_segmentation_list' if isinstance(annotation, tt.SmartSegMeas)
+                         else 'meas_polygon_list' if polygon else 'meas_rect_list')
                 if image not in self.images or annotation not in getattr(image, field, []):
                     return
                 annotation.roi_rgb = rgb
@@ -1590,7 +1676,7 @@ class DroneIrWindow(QMainWindow):
         self._show_polyline_measurement(annotation)
 
     def _show_polyline_measurement(self, annotation):
-        from polyline_dialog import PolylineMeasurementDialog
+        from gui.polyline_dialog import PolylineMeasurementDialog
         dialog = PolylineMeasurementDialog(annotation, self._ensure_current_preview_file(),
                                             self.work_image.raw_data_undis.shape,
                                             temp_unit=self.temp_unit, parent=self)
@@ -1696,6 +1782,8 @@ class DroneIrWindow(QMainWindow):
             self.images[self.active_image].meas_polyline_list = []
         elif type == 'polygon':
             self.images[self.active_image].meas_polygon_list = []
+        elif type == 'segmentation':
+            self.images[self.active_image].meas_segmentation_list = []
 
         self.retrace_items()
 
@@ -1872,6 +1960,13 @@ class DroneIrWindow(QMainWindow):
         lookup_text = item.text()
         print(f"Deleting annotation: {lookup_text}")
 
+        if item.parent() is not None and item.parent().text() == SEGMENTATION_MEAS_NAME:
+            for annotation in getattr(self.work_image, 'meas_segmentation_list', []):
+                if annotation.name == lookup_text:
+                    self._show_rectangle_measurement(annotation)
+                    return
+            return
+
         if item.parent() is not None and item.parent().text() == POLYGON_MEAS_NAME:
             for annotation in getattr(self.work_image, 'meas_polygon_list', []):
                 if annotation.name == lookup_text:
@@ -1984,7 +2079,7 @@ class DroneIrWindow(QMainWindow):
             return
             
         # Open the report configuration dialog
-        from dialogs import ReportConfigDialog
+        from gui.dialogs import ReportConfigDialog
         dialog = ReportConfigDialog(self, images=self.images)
         
         # If the dialog is accepted, create the report
@@ -2554,6 +2649,8 @@ class DroneIrWindow(QMainWindow):
     def _sync_current_image_capabilities(self):
         """RGB tools and calibration aliases follow the image, not the folder."""
         image = self.work_image
+        self.actionSmart_segmentation.setEnabled(getattr(image, 'raw_data_undis', None) is not None
+                                                 and not getattr(self, '_busy_widgets', []))
         self.has_rgb = bool(image and (getattr(image, 'rgb_path_original', '') or
                                       getattr(image, 'is_ortho', False) and getattr(image, 'rgb_path', '')))
         if image is not None and hasattr(image, 'drone_model'):
@@ -2578,6 +2675,20 @@ class DroneIrWindow(QMainWindow):
         if not self.has_rgb:
             self._dual_rgb_request_id = getattr(self, '_dual_rgb_request_id', 0) + 1
             self._dual_rgb_pending = None
+        self._sync_session_actions()
+
+    def _sync_session_actions(self, *_):
+        """Session actions reflect live data, never a stale pre-render snapshot."""
+        project = getattr(self, 'project', None)
+        busy = bool(getattr(self, '_busy_widgets', []) or
+                    getattr(self, '_navigation_target', None) is not None or
+                    getattr(project, 'busy', False) or getattr(project, 'restoring', False))
+        has_picture = (self.dual_viewer.has_images() if self.tabWidget.currentIndex() == 1
+                       else self.viewer.has_photo())
+        has_session = bool(self.images or self.work_image is not None or has_picture or
+                           getattr(project, 'tracked', False))
+        self.actionSave_Image.setEnabled(has_picture and not busy)
+        self.actionReset_all.setEnabled(has_session and not busy)
 
     def load_folder_phase2(self, skip_update_list=False):
         """Execute phase 2 of folder loading process for thermal images.
@@ -2635,6 +2746,7 @@ class DroneIrWindow(QMainWindow):
         self.pushButton_delete_lines.setEnabled(True)
         self.pushButton_delete_polylines.setEnabled(True)
         self.pushButton_delete_polygons.setEnabled(True)
+        self.pushButton_delete_segmentations.setEnabled(True)
         self.pushButton_hide_markers.setEnabled(True)
 
         # Enable action
@@ -2648,6 +2760,7 @@ class DroneIrWindow(QMainWindow):
         self.actionPolygon_meas.setEnabled(True)
         self.action3D_temperature.setEnabled(True)
         self.actionAnalytics.setEnabled(bool(self.images))
+        self.actionSmart_segmentation.setEnabled(bool(self.images))
         self.actionFind_maxima.setEnabled(True)
         self.actionProcess_all.setEnabled(not self.is_ortho_mode)
         self.actionCreate_anim.setEnabled(True)
@@ -2688,7 +2801,7 @@ class DroneIrWindow(QMainWindow):
             return
 
         try:
-            from dialogs import MapDialog
+            from gui.dialogs import MapDialog
         except Exception as e:
             QMessageBox.critical(self, "Map dialog error", f"Could not load MapDialog: {str(e)}")
             return
@@ -2798,6 +2911,18 @@ class DroneIrWindow(QMainWindow):
             # Main-menu call: use full export dialog equivalent to batch export for one image.
             if not folder:
                 if self.work_image is None:
+                    # A standalone/custom viewer image can still be saved even
+                    # when it has no radiometric image object/export settings.
+                    if self.viewer.has_photo():
+                        path, _ = QFileDialog.getSaveFileName(
+                            self, 'Save current view', 'current_view.png',
+                            'PNG image (*.png);;JPEG image (*.jpg *.jpeg)')
+                        if not path:
+                            return None
+                        output_folder, output_name = os.path.split(os.path.abspath(path))
+                        return self.save_image(output_folder, output_name,
+                                               include_measurements=True,
+                                               include_legend=self.checkBox_legend.isChecked())
                     QMessageBox.warning(self, "No image", "Load an image before exporting.")
                     return None
 
@@ -3119,6 +3244,8 @@ class DroneIrWindow(QMainWindow):
 
         # Clean graphics scene
         self.viewer.clean_complete()
+        self.dual_viewer.refresh()
+        self.dual_viewer.clear_legend()
 
         # Clear image combobox
         self.comboBox_img.clear()
@@ -3177,6 +3304,7 @@ class DroneIrWindow(QMainWindow):
         self.pushButton_delete_lines.setEnabled(False)
         self.pushButton_delete_polylines.setEnabled(False)
         self.pushButton_delete_polygons.setEnabled(False)
+        self.pushButton_delete_segmentations.setEnabled(False)
         self.pushButton_hide_markers.setChecked(False)
         self.pushButton_hide_markers.setEnabled(False)
         self.pushButton_right.setEnabled(False)
@@ -3199,6 +3327,7 @@ class DroneIrWindow(QMainWindow):
         self.actionPolygon_meas.setEnabled(False)
         self.action3D_temperature.setEnabled(False)
         self.actionAnalytics.setEnabled(False)
+        self.actionSmart_segmentation.setEnabled(False)
         self.actionFind_maxima.setEnabled(False)
         self.actionProcess_all.setEnabled(False)
         self.actionCreate_anim.setEnabled(False)
@@ -3222,6 +3351,7 @@ class DroneIrWindow(QMainWindow):
         self.skip_update = previous_skip_state
         if hasattr(self, 'project'):
             self.project.reset()
+        self._sync_session_actions()
 
     # IMAGE ALIGNMENT __________________________________________________________
     def image_matching(self):
@@ -3418,7 +3548,7 @@ class DroneIrWindow(QMainWindow):
         """Create and save a visual fusion without changing dataset processing."""
         if self.work_image is None or not self.has_rgb:
             return
-        from edge_fusion_dialog import EdgeFusionDialog
+        from gui.edge_fusion_dialog import EdgeFusionDialog
         edge_params = [self.edge_method, self.edge_color, self.edge_bil, self.edge_blur,
                        self.edge_blur_size, self.edge_opacity]
         dialog = EdgeFusionDialog(self.work_image, edge_params, self,
@@ -3698,9 +3828,9 @@ class DroneIrWindow(QMainWindow):
         busy = bool(busy or getattr(self, '_navigation_target', None) is not None)
         if busy:
             if not getattr(self, '_busy_widgets', None):
-                widgets = [self.viewer, self.treeView, self.actionSave_Image, self.actionCompose,
+                widgets = [self.viewer, self.treeView, self.actionSave_Image, self.actionReset_all, self.actionCompose,
                            self.actionFind_maxima, self.action3D_temperature, self.actionCreate_edge_mix,
-                           self.actionDetect_object, self.pushButton_match]
+                           self.actionDetect_object, self.actionSmart_segmentation, self.pushButton_match]
                 self._busy_widgets = [(widget, widget.isEnabled()) for widget in widgets]
             for widget, _ in self._busy_widgets:
                 widget.setEnabled(False)
@@ -3709,6 +3839,7 @@ class DroneIrWindow(QMainWindow):
                 widget.setEnabled(enabled)
             self._busy_widgets = []
             self._sync_current_image_capabilities()
+        self._sync_session_actions()
 
     def update_img_to_preview(self, direction):
         """Prepare cold captures off-thread; only the latest selection is committed."""
@@ -4082,6 +4213,8 @@ class DroneIrWindow(QMainWindow):
             self.actionPolyline_meas.setEnabled(bool(self.images) and self.comboBox_view.currentIndex() == 0)
             self.actionPolygon_meas.setEnabled(bool(self.images) and self.comboBox_view.currentIndex() == 0)
 
+        self._sync_session_actions()
+
     def hand_pan(self):
         # switch back to hand tool
         self.actionHand_selector.setChecked(True)
@@ -4113,32 +4246,12 @@ class DroneIrWindow(QMainWindow):
                 self.progressBar.setVisible(True)
 
     def add_all_icons(self):
-        # self.add_icon(res.find('img/svg_icons/label.svg'), self.pushButton_addCat)
-        add_icon(res.find('img/svg_icons/folder.svg'), self.actionLoad_folder)
-        if hasattr(self, "actionLoad_orthomosaic"):
-            add_icon(res.find('img/svg_icons/folder.svg'), self.actionLoad_orthomosaic)
-        add_icon(res.find('img/svg_icons/rectangle.svg'), self.actionRectangle_meas)
-        add_icon(res.find('img/svg_icons/hand.svg'), self.actionHand_selector)
-        # self.add_icon(res.find('img/svg_icons/forest.svg'), self.actionRun)
-        add_icon(res.find('img/svg_icons/reset.svg'), self.actionReset_all)
-        # self.add_icon(res.find('img/svg_icons/settings.svg'), self.actionParameters)
+        configure_main_toolbar(self.toolBar, self)
         add_icon(res.find('img/svg_icons/info.svg'), self.actionInfo)
         add_icon(res.find('img/svg_icons/drone.svg'), self.actionDrone_catalogue)
-        add_icon(res.find('img/svg_icons/point.svg'), self.actionSpot_meas)
-        add_icon(res.find('img/svg_icons/line.svg'), self.actionLine_meas)
-        add_icon(res.find('img/svg_icons/polyline.svg'), self.actionPolyline_meas)
-        add_icon(res.find('img/svg_icons/polygon.svg'), self.actionPolygon_meas)
-        add_icon(res.find('img/svg_icons/measure.svg'), self.actionAnalytics)
+        add_icon(res.find('img/svg_icons/delete_segmentation.svg'), self.pushButton_delete_segmentations)
         add_icon(res.find('img/svg_icons/delete_polyline.svg'), self.pushButton_delete_polylines)
         add_icon(res.find('img/svg_icons/delete_polygon.svg'), self.pushButton_delete_polygons)
-        add_icon(res.find('img/svg_icons/compare.svg'), self.actionCompose)
-        add_icon(res.find('img/svg_icons/edge_mix.svg'), self.actionCreate_edge_mix)
-        add_icon(res.find('img/svg_icons/3d.svg'), self.action3D_temperature)
-        add_icon(res.find('img/svg_icons/maxima.svg'), self.actionFind_maxima)
-        add_icon(res.find('img/svg_icons/robot.svg'), self.actionDetect_object)
-        add_icon(res.find('img/svg_icons/layers.svg'), self.actionProcess_all)
-        add_icon(res.find('img/svg_icons/save_image.svg'), self.actionSave_Image)
-        add_icon(res.find('img/svg_icons/report.svg'), self.actionCreate_Report)
         add_icon(res.find('img/svg_icons/anim.svg'), self.actionCreate_anim)
 
         add_icon(res.find('img/svg_icons/reset_range.svg'), self.pushButton_reset_range)
@@ -4180,7 +4293,7 @@ class DroneIrWindow(QMainWindow):
 
     def open_drone_catalogue(self):
         """Read-only camera reference, also available before importing a folder."""
-        from drone_catalogue_dialog import DroneCatalogueDialog
+        from gui.drone_catalogue_dialog import DroneCatalogueDialog
         image = getattr(self, 'work_image', None)
         model = getattr(getattr(image, 'drone_model', None), 'name', None)
         dialog = DroneCatalogueDialog(parent=self, initial_model=model)
@@ -4188,7 +4301,7 @@ class DroneIrWindow(QMainWindow):
 
     def open_options(self):
         """Open the options dialog and apply changes."""
-        from dialogs import DialogOptions
+        from gui.dialogs import DialogOptions
         dialog = DialogOptions(current_temp_unit=self.temp_unit, parent=self)
         if dialog.exec():
             new_unit = dialog.get_temp_unit()
@@ -4236,6 +4349,9 @@ class DroneIrWindow(QMainWindow):
                     for polygon in getattr(self.work_image, 'meas_polygon_list', []):
                         polygon.compute_highlights(temp_unit=self.temp_unit)
                         polygon.create_items(temp_unit=self.temp_unit)
+                    for segmentation in getattr(self.work_image, 'meas_segmentation_list', []):
+                        segmentation.compute_highlights(temp_unit=self.temp_unit)
+                        segmentation.create_items(temp_unit=self.temp_unit)
 
                     # Refresh annotations and preview
                     self.retrace_items()

@@ -26,8 +26,8 @@ from tools.core import ProcessedIm, OrthoProcessedIm, RectMeas, CameraUndistorte
 from tools import thermal_tools as tt
 from utils.background import LatestJobRunner
 from main import DroneIrWindow
-from dialogs import Meas3dDialog
-from widgets import DualViewer
+from gui.dialogs import Meas3dDialog
+from gui.widgets import DualViewer
 
 
 def image(cache, path='image.JPG', rgb=''):

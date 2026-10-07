@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import QApplication, QGraphicsLineItem, QGraphicsScene
 from main import DroneIrWindow
 from tools.core import LineMeas, PointMeas
 from utils.ui import AnnotationLabel, annotation_export_layout, layout_annotation_labels
-from widgets import CircularPixmapItem, PhotoViewer
+from gui.widgets import CircularPixmapItem, PhotoViewer
 from test_polyline_measurements import make_measurement
 
 

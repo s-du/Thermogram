@@ -734,6 +734,8 @@ class ProcessedIm:
         self.meas_polyline_list = []
         self.nb_meas_polygon = 0
         self.meas_polygon_list = []
+        self.nb_meas_segmentation = 0
+        self.meas_segmentation_list = []
 
         # for custom images
         self.nb_custom_imgs = 0
@@ -1615,6 +1617,62 @@ class PolygonMeas(RectMeas):
         for number, point in enumerate(self.vertices, 1):
             self.ellipse_items.append(annotation_marker(point, 4))
             self.text_items.append(AnnotationLabel(f'P{number}', point, vertex=True))
+
+
+class SmartSegMeas(PolygonMeas):
+    """SAM2-derived polygon with an authoritative native thermal mask."""
+    def __init__(self, path_item, vertices):
+        super().__init__(path_item, vertices)
+        self.segmentation_mask = np.empty((0, 0), dtype=bool)
+        self.segmentation_origin = (0, 0)
+        self.segmentation_shape = (0, 0)
+        self.segmentation_metadata = {}
+
+    def compute_temp_data(self, coords, raw_data):
+        mask = np.asarray(self.segmentation_mask, dtype=bool)
+        if raw_data is None or tuple(raw_data.shape) != tuple(self.segmentation_shape):
+            raise ValueError('Segmentation mask and native thermal dimensions differ')
+        x, y = map(int, self.segmentation_origin)
+        height, width = mask.shape
+        if not mask.any() or x < 0 or y < 0 or x + width > raw_data.shape[1] or y + height > raw_data.shape[0]:
+            raise ValueError('Invalid segmentation mask bounds')
+        data = raw_data[y:y + height, x:x + width].astype(np.result_type(raw_data.dtype, np.float32), copy=True)
+        data[~mask | ~np.isfinite(data)] = np.nan
+        if not np.isfinite(data).any():
+            raise ValueError('The segmented object contains no valid temperatures')
+        self._raw_roi_origin = (x, y)
+        self.region_mask, self.data_roi = mask, data
+
+    def crop_pixels(self, pixels, scene_size):
+        # RGB passed here is the full-resolution aligned crop, on the IR grid.
+        height, width = pixels.shape[:2]
+        ih, iw = self.segmentation_shape
+        x, y = self.segmentation_origin
+        mh, mw = self.segmentation_mask.shape
+        x1, y1 = int(np.floor(x * width / iw)), int(np.floor(y * height / ih))
+        x2, y2 = min(width, int(np.ceil((x + mw) * width / iw))), min(height, int(np.ceil((y + mh) * height / ih)))
+        crop = pixels[y1:y2, x1:x2]
+        if crop.ndim == 2:
+            crop = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGRA)
+        elif crop.shape[2] == 3:
+            crop = cv2.cvtColor(crop, cv2.COLOR_BGR2BGRA)
+        else:
+            crop = crop.copy()
+        xx, yy = np.meshgrid((np.arange(x1, x2) + .5) * iw / width - .5 - x,
+                             (np.arange(y1, y2) + .5) * ih / height - .5 - y)
+        mask = cv2.remap(self.segmentation_mask.astype(np.uint8), xx.astype(np.float32), yy.astype(np.float32),
+                         cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT)
+        crop[mask == 0, 3] = 0
+        return crop
+
+    def create_items(self, temp_unit='C'):
+        # Hundreds of contour vertices are useful geometry, not temperature labels.
+        RectMeas.create_items(self, temp_unit)
+        configure_annotation_item(self.main_item)
+
+    def compute_highlights(self, temp_unit='C'):
+        return [['Segmentation source', self.segmentation_metadata.get('source', 'SAM2')],
+                *super().compute_highlights(temp_unit)]
 
 
 # CROP OPS __________________________________________________

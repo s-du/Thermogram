@@ -33,7 +33,7 @@ from tools.core import CameraUndistorter
 from tools import edge_fusion as ef
 from utils.ui import ImageGraphicsView
 from utils.comparison_view import BeforeAfterImageView
-from edge_fusion_dialog import EdgeFusionDialog, preview_image, save_workshop_image
+from gui.edge_fusion_dialog import EdgeFusionDialog, preview_image, save_workshop_image
 
 
 RUNTIME = Path(__file__).parent / '_runtime'
@@ -209,7 +209,7 @@ class EdgeFusionBackendTests(unittest.TestCase):
             path = Path(folder) / 'existing.png'
             original = np.full_like(self.rgb, 27)
             tt.cv_write_all_path(original, path)
-            with patch('edge_fusion_dialog.os.replace', side_effect=PermissionError('File locked')):
+            with patch('gui.edge_fusion_dialog.os.replace', side_effect=PermissionError('File locked')):
                 with self.assertRaises(PermissionError):
                     save_workshop_image(path, self.rgb, self.settings)
             np.testing.assert_array_equal(tt.cv_read_all_path(path), original)
@@ -539,14 +539,14 @@ class EdgeFusionUiTests(unittest.TestCase):
 
     def test_save_cancel_keeps_dialog_open_then_saves_latest_fusion(self):
         self.await_render()
-        with patch('edge_fusion_dialog.QFileDialog.getSaveFileName', return_value=('', 'PNG')):
+        with patch('gui.edge_fusion_dialog.QFileDialog.getSaveFileName', return_value=('', 'PNG')):
             self.dialog._choose_save()
         self.assertFalse(self.dialog._closed)
         self.dialog.original_check.setChecked(True)
         expected = self.dialog._result[2].copy()
         with tempfile.TemporaryDirectory(dir=RUNTIME) as folder:
             path = Path(folder) / 'accepted.png'
-            with patch('edge_fusion_dialog.QFileDialog.getSaveFileName', return_value=(str(path), 'PNG')):
+            with patch('gui.edge_fusion_dialog.QFileDialog.getSaveFileName', return_value=(str(path), 'PNG')):
                 self.dialog._choose_save()
             deadline = time.monotonic() + 10
             while not self.dialog.saved_path and time.monotonic() < deadline:
@@ -576,7 +576,7 @@ class EdgeFusionUiTests(unittest.TestCase):
                                colormap='Greys_r', full_resolution=True)
             from dataclasses import asdict
             path.write_text(json.dumps({'version': 1, 'settings': asdict(settings), 'legend_type': 'colorbar'}))
-            with patch('edge_fusion_dialog.QFileDialog.getOpenFileName', return_value=(str(path), 'JSON')):
+            with patch('gui.edge_fusion_dialog.QFileDialog.getOpenFileName', return_value=(str(path), 'JSON')):
                 self.dialog._load_recipe()
             self.assertEqual(self.dialog.settings().tmin, 10.)
             self.assertEqual(self.dialog.settings().tmax, 50.)

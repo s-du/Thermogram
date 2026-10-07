@@ -19,7 +19,7 @@ from PyQt6.QtCore import QItemSelectionModel, QLineF, QPoint, QPointF, QRectF, Q
 from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QGraphicsLineItem, QGraphicsRectItem, QMessageBox
 
-from analytics_dialog import (AnalyticsDialog, AnalyticsFilterProxy, AnalyticsJob, AnalyticsTableModel,
+from gui.analytics_dialog import (AnalyticsDialog, AnalyticsFilterProxy, AnalyticsJob, AnalyticsTableModel,
                               ColumnFilterMenu, HistogramDialog, RECORD_ROLE, atomic_csv, series_color)
 from main import DroneIrWindow
 from tools.analytics import (MeasurementRecord, calculate_statistics, histogram_distribution,
@@ -239,11 +239,11 @@ class AnalyticsQtTests(QtTests):
         point = dialog.table.visualRect(dialog.proxy.index(1, 1)).center()
         QTest.mouseClick(dialog.table.viewport(), Qt.MouseButton.RightButton, pos=point)
         self.assertEqual(dialog.selected_records(), expected)
-        with patch('analytics_dialog.QMenu.exec'):
+        with patch('gui.analytics_dialog.QMenu.exec'):
             dialog.context_menu(point)
         self.assertEqual(dialog.selected_records(), expected)
         point = dialog.table.visualRect(dialog.proxy.index(3, 1)).center()
-        with patch('analytics_dialog.QMenu.exec'):
+        with patch('gui.analytics_dialog.QMenu.exec'):
             dialog.context_menu(point)
         self.assertEqual(dialog.selected_records(), [dialog.proxy.index(3, 0).data(RECORD_ROLE)])
 
@@ -356,13 +356,13 @@ class AnalyticsQtTests(QtTests):
         dialog.proxy.set_column_filter(2, {'Rectangle', 'Polyline'})
         with tempfile.TemporaryDirectory(dir='tests') as folder:
             path = Path(folder) / 'export.csv'
-            with patch('analytics_dialog.QFileDialog.getSaveFileName', return_value=(str(path), '')):
+            with patch('gui.analytics_dialog.QFileDialog.getSaveFileName', return_value=(str(path), '')):
                 dialog.export_table()
             self.wait_for(lambda: path.exists() and dialog._export_job is None)
             rows = list(csv.DictReader(io.StringIO(path.read_text(encoding='utf-8-sig'))))
             self.assertEqual([row['Annotation'] for row in rows], [row.name for row in dialog.visible_records()])
             self.select(dialog, [1])
-            with patch('analytics_dialog.QFileDialog.getSaveFileName', return_value=(str(path), '')):
+            with patch('gui.analytics_dialog.QFileDialog.getSaveFileName', return_value=(str(path), '')):
                 dialog.export_table(True)
             self.wait_for(lambda: dialog._export_job is None)
             rows = list(csv.DictReader(io.StringIO(path.read_text(encoding='utf-8-sig'))))
@@ -401,7 +401,8 @@ class AnalyticsQtTests(QtTests):
         window = DroneIrWindow()
         self.addCleanup(window.close)
         actions = window.toolBar.actions()
-        self.assertIs(actions[actions.index(window.actionPolygon_meas) + 1], window.actionAnalytics)
+        self.assertIs(actions[actions.index(window.actionPolygon_meas) + 1], window.actionSmart_segmentation)
+        self.assertIs(actions[actions.index(window.actionSmart_segmentation) + 1], window.actionAnalytics)
         self.assertFalse(window.actionAnalytics.icon().isNull())
         self.assertFalse(window.actionAnalytics.isEnabled())
         window.images = self.examples()

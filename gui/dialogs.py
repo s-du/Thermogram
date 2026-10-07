@@ -1,3 +1,4 @@
+"""Thermogram graphical interface module."""
 # Standard library imports
 import json
 import logging
@@ -9,7 +10,7 @@ from shutil import copyfile
 # Third-party imports
 import cv2
 from matplotlib import cm
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas, NavigationToolbar2QT
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas, NavigationToolbar2QT
 from matplotlib.figure import Figure
 import numpy as np
 from PIL import Image
@@ -23,7 +24,8 @@ from PyQt6.QtWidgets import *
 from PyQt6.uic import loadUi  # PyQt6 has uic to load UI files
 
 # Custom library imports
-import widgets as wid
+from utils.config import config
+from gui import widgets as wid
 import resources as res
 from tools import thermal_tools as tt
 from tools import ai_tools as ai
@@ -3176,7 +3178,7 @@ class DialogSingleImageExport(QtWidgets.QDialog):
     def __init__(self, default_folder, parameters_style, parameters_temp, parameters_radiometric, parent=None,
                  rgb_undistort_default=False):
         super().__init__(parent)
-        basepath = os.path.dirname(__file__)
+        basepath = str(config.BASE_DIR)
         basename = 'export_dialog'
         uifile = os.path.join(basepath, 'ui/%s.ui' % basename)
         loadUi(uifile, self)
@@ -3222,7 +3224,7 @@ class DialogBatchExport(QtWidgets.QDialog):
     def __init__(self, img_list, default_folder, parameters_style, parameters_temp, parameters_radiometric,
                  parent=None, rgb_undistort_default=False, preselect_indices=None):
         super().__init__(parent)
-        basepath = os.path.dirname(__file__)
+        basepath = str(config.BASE_DIR)
         basename = 'export_dialog'
         uifile = os.path.join(basepath, 'ui/%s.ui' % basename)
         loadUi(uifile, self)
@@ -3310,7 +3312,7 @@ class DialogOptions(QtWidgets.QDialog):
 
     def __init__(self, current_temp_unit='C', parent=None):
         super().__init__(parent)
-        basepath = os.path.dirname(__file__)
+        basepath = str(config.BASE_DIR)
         uifile = os.path.join(basepath, 'ui/options_dialog.ui')
         loadUi(uifile, self)
 
@@ -3331,7 +3333,7 @@ class DialogEdgeOptions(QtWidgets.QDialog):
 
     def __init__(self, parameters, parent=None):
         QtWidgets.QDialog.__init__(self)
-        basepath = os.path.dirname(__file__)
+        basepath = str(config.BASE_DIR)
         basename = 'edge_options'
         uifile = os.path.join(basepath, 'ui/%s.ui' % basename)
         loadUi(uifile, self)
@@ -3660,7 +3662,7 @@ class ReportConfigDialog(QtWidgets.QDialog):
 class MeasLineDialog(QtWidgets.QDialog):
     def __init__(self, data, temp_unit='C', *, polyline=None, parent=None):
         QtWidgets.QDialog.__init__(self, parent)
-        basepath = os.path.dirname(__file__)
+        basepath = str(config.BASE_DIR)
         basename = 'meas_dialog_2d'
         uifile = os.path.join(basepath, 'ui/%s.ui' % basename)
         loadUi(uifile, self)
@@ -3891,7 +3893,7 @@ def _remove_area_placeholder_spacers(layout):
 class Meas3dDialog_simple(QtWidgets.QDialog):
     def __init__(self, rect_annot, temp_unit='C'):
         QtWidgets.QDialog.__init__(self)
-        basepath = os.path.dirname(__file__)
+        basepath = str(config.BASE_DIR)
         basename = 'meas_dialog_3d_simple'
         uifile = os.path.join(basepath, 'ui/%s.ui' % basename)
         loadUi(uifile, self)
@@ -3989,7 +3991,7 @@ class Meas3dDialog_simple(QtWidgets.QDialog):
 class Meas3dDialog(QtWidgets.QDialog):
     def __init__(self, rect_annot, temp_unit='C'):
         QtWidgets.QDialog.__init__(self)
-        basepath = os.path.dirname(__file__)
+        basepath = str(config.BASE_DIR)
         basename = 'meas_dialog_3d'
         uifile = os.path.join(basepath, 'ui/%s.ui' % basename)
         loadUi(uifile, self)

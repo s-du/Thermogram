@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import QGraphicsLineItem, QGraphicsRectItem, QMessageBox
 from test_polyline_measurements import QtTests, make_measurement, SAMPLE
 from test_polygon_measurements import polygon
 from main import DroneIrWindow
-from project_ui import LocateSourcesDialog
+from gui.project_ui import LocateSourcesDialog
 from tools import project_store as store
 from tools.core import (CameraUndistorter, DroneModel, LineMeas, OrthoProcessedIm, PointMeas,
                         ProcessedIm, RectMeas)
@@ -71,7 +71,7 @@ class ProjectStoreTests(QtTests):
         self.addCleanup(self.directory.cleanup)
         self.folder = Path(self.directory.name)
         self.path = self.folder / 'session.tgp'
-        warning = patch('project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Cancel)
+        warning = patch('gui.project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Cancel)
         self.warnings = warning.start()
         self.addCleanup(warning.stop)
         self.image = ortho(self.folder)
@@ -101,6 +101,9 @@ class ProjectStoreTests(QtTests):
         store.restore_annotations(restored, contents.manifest['images'][0], contents.arrays)
         store.ensure_annotation_items(restored, 'F')
         for kind, field in store.ANNOTATIONS.items():
+            if not getattr(self.image, field):
+                self.assertEqual(getattr(restored, field), [])
+                continue
             original, loaded = getattr(self.image, field)[0], getattr(restored, field)[0]
             self.assertEqual(loaded.name, original.name)
             self.assertEqual(loaded.visible, original.visible)
@@ -264,7 +267,7 @@ class ProjectUiTests(QtTests):
         self.app.processEvents()
         self.window.project.settings = QSettings(str(self.folder / 'settings.ini'), QSettings.Format.IniFormat)
         self.path = self.folder / 'session.tgp'
-        warning = patch('project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Cancel)
+        warning = patch('gui.project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Cancel)
         self.warnings = warning.start()
         self.addCleanup(warning.stop)
 
@@ -425,12 +428,12 @@ class ProjectUiTests(QtTests):
     def test_save_as_uses_new_path_and_closing_cancel_keeps_session_open(self):
         self.populate()
         new_path = str(self.folder / 'another.tgp')
-        with patch('project_ui.QFileDialog.getSaveFileName', return_value=(new_path, '')):
+        with patch('gui.project_ui.QFileDialog.getSaveFileName', return_value=(new_path, '')):
             self.assertTrue(self.window.project.save_as())
         self.assertEqual(self.window.project.path, new_path)
         self.assertTrue(self.path.exists())
         self.window.work_image.remarks = 'Not yet saved'
-        with patch('project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Cancel):
+        with patch('gui.project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Cancel):
             self.window.close()
         self.assertTrue(self.window.isVisible())
         self.assertTrue(self.window.images)
@@ -446,7 +449,7 @@ class ProjectUiTests(QtTests):
         self.window.project.new_session()
         self.assertTrue(self.window.project.dirty())
         self.assertEqual(self.window.project.path, '')
-        with patch('project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Cancel):
+        with patch('gui.project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Cancel):
             self.window.project.reset_requested()
         self.assertTrue(self.window.images)
 
@@ -472,13 +475,13 @@ class ProjectUiTests(QtTests):
         self.assertFalse(self.window.project.dirty())
         self.window.work_image.remarks = 'Changed'
         self.assertTrue(self.window.project.dirty())
-        with patch('project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Cancel):
+        with patch('gui.project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Cancel):
             self.assertFalse(self.window.project.confirm_discard())
             self.window.project.reset_requested()
             self.assertTrue(self.window.images)
-        with patch('project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Discard):
+        with patch('gui.project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Discard):
             self.assertTrue(self.window.project.confirm_discard())
-        with patch('project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Save), \
+        with patch('gui.project_ui.QMessageBox.warning', return_value=QMessageBox.StandardButton.Save), \
              patch.object(self.window.project, 'save', return_value=False):
             self.assertFalse(self.window.project.confirm_discard())
 
@@ -487,11 +490,11 @@ class ProjectUiTests(QtTests):
         old = self.window.work_image
         bad = self.folder / 'broken.tgp'
         bad.write_bytes(b'invalid file')
-        with patch('project_ui.QMessageBox.warning') as message:
+        with patch('gui.project_ui.QMessageBox.warning') as message:
             self.assertFalse(self.window.project.load(str(bad)))
         message.assert_called_once()
         self.assertIs(self.window.work_image, old)
-        with patch('project_ui.QFileDialog.getOpenFileName', return_value=('', '')):
+        with patch('gui.project_ui.QFileDialog.getOpenFileName', return_value=('', '')):
             self.assertFalse(self.window.project.load())
         self.assertIs(self.window.work_image, old)
 
@@ -503,7 +506,7 @@ class ProjectUiTests(QtTests):
         self.assertEqual(Path(self.window.project.recent_paths()[0]).name, '14.tgp')
         settings = QSettings(str(self.folder / 'settings.ini'), QSettings.Format.IniFormat)
         self.assertEqual(len(settings.value('projects/recent', [], type=list)), 10)
-        with patch('project_ui.QMessageBox.question', return_value=QMessageBox.StandardButton.Yes):
+        with patch('gui.project_ui.QMessageBox.question', return_value=QMessageBox.StandardButton.Yes):
             self.assertFalse(self.window.project.open_recent(str(self.folder / '14.tgp')))
         self.assertEqual(len(self.window.project.recent_paths()), 9)
         self.window.project.clear_recents()

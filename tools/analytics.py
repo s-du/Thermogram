@@ -15,6 +15,7 @@ MEASUREMENT_TYPES = (
     ('Spot', 'meas_point_list'), ('Line', 'meas_line_list'),
     ('Polyline', 'meas_polyline_list'), ('Rectangle', 'meas_rect_list'),
     ('Polygon', 'meas_polygon_list'),
+    ('Segmentation', 'meas_segmentation_list'),
 )
 
 
@@ -73,16 +74,16 @@ def _current_samples(image, annotation, kind):
         # Copy the measurement shell, never its graphics items or full image.
         # These sampling methods replace data arrays without modifying items.
         snapshot = copy(annotation)
-        if kind in ('Rectangle', 'Polygon'):
+        if kind in ('Rectangle', 'Polygon', 'Segmentation'):
             snapshot.compute_temp_data(snapshot.get_coord_from_item(snapshot.main_item), raw)
         else:
             snapshot.compute_data(raw)
-        if kind == 'Polygon':
+        if kind in ('Polygon', 'Segmentation'):
             return np.asarray(snapshot.data_roi), snapshot.region_mask
         return np.asarray(snapshot.data_roi)
     if kind == 'Spot':
         return np.asarray([annotation.temp])
-    if kind == 'Polygon':
+    if kind in ('Polygon', 'Segmentation'):
         return np.asarray(annotation.data_roi), annotation.region_mask
     return np.asarray(annotation.data_roi)
 
@@ -109,7 +110,7 @@ def snapshot_measurements(images, picture_names=None):
                 region_mask = None
                 try:
                     samples = _current_samples(image, annotation, kind)
-                    if kind == 'Polygon':
+                    if kind in ('Polygon', 'Segmentation'):
                         samples, region_mask = samples
                         region_mask = np.asarray(region_mask, dtype=bool).view()
                         if region_mask.shape != samples.shape:
@@ -117,13 +118,13 @@ def snapshot_measurements(images, picture_names=None):
                         region_mask.setflags(write=False)
                     if not np.issubdtype(samples.dtype, np.number):
                         samples = np.asarray(samples, dtype=float)
-                    if kind not in ('Rectangle', 'Polygon'):
+                    if kind not in ('Rectangle', 'Polygon', 'Segmentation'):
                         samples = samples.reshape(-1)
                     elif samples.ndim != 2:
                         raise ValueError('Area temperature data must be a matrix')
                 except Exception as exc:
                     # A legacy/broken measurement must not hide the rest.
-                    samples = np.empty((0, 0) if kind in ('Rectangle', 'Polygon') else (0,))
+                    samples = np.empty((0, 0) if kind in ('Rectangle', 'Polygon', 'Segmentation') else (0,))
                     region_mask = None
                     issue = str(exc)
                 samples = samples.view()

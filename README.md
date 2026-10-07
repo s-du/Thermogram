@@ -343,8 +343,16 @@ that image's temperature range. Radiometric TIFF exports elsewhere remain unchan
 - `tools/`: Contains essential image processing logic for the application.
 - `ui/`: The user interface files for the application.
 - `main.py`: The main Python script for running the application.
-- `dialogs.py`: Handles the dialog logic.
-- `widgets.py`: Defines Pyside6 widgets and UI components.
+- `gui/`: PyQt6 dialogs, custom viewers/widgets, and project-session UI controllers.
+- `utils/`: Shared configuration, UI helpers, logging, and exceptions.
+- `tests/`: Automated regression tests (run with `python -m unittest discover -s tests -v`).
+- `docs/`: Architecture and supporting documentation.
+
+Only `main.py` remains at the root as the application entry point. Launch with
+`python main.py`; supporting GUI modules are imported through the `gui` package.
+
+Smart segmentation uses a local SAM2 checkpoint to turn an IR/RGB box prompt
+into a thermal area annotation. See [setup and workflow](docs/SMART_SEGMENTATION.md).
 
 ## Topics
 - Drones
