@@ -70,6 +70,10 @@ This folder contains most of the application’s “business logic”.
   - Word report generation using `python-docx`.
   - Adds images and measurement summaries (tables) into structured sections.
 
+- **`tools/isotherms.py`**
+  - Floating-point temperature isolines, display-only smoothing and anti-aliased rendering.
+  - Shared contour/topographic modes for previews and exports, with bounded line density and no-data masking.
+
 - **`tools/thermal_3d_refactored.py`**
   - 3D visualization utilities (Open3D-based), used for voxel/surface-like views.
 

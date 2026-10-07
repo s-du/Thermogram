@@ -315,6 +315,10 @@ class DroneIrWindow(QMainWindow):
 
             self.comboBox_view.addItems(self._view_list)
             self.comboBox_post.addItems(self._img_post)
+            from tools.isotherms import CONTOUR_TOOLTIPS
+            self.comboBox_post.setToolTip('Visual post-processing only; measurement temperatures are unchanged.')
+            for mode, tip in CONTOUR_TOOLTIPS.items():
+                self.comboBox_post.setItemData(self._img_post.index(mode), tip, Qt.ItemDataRole.ToolTipRole)
 
             debug("Combo boxes initialized successfully")
 

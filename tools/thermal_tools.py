@@ -21,6 +21,7 @@ from blend_modes import dodge, multiply, overlay, normal
 from tools.core import *
 from tools.processing_cache import cache_for_image, file_signature
 from tools import alignment as lens_alignment
+from tools.isotherms import CONTOUR_MODES, render_isotherms
 
 # PySide6 imports
 from PyQt6 import QtCore
@@ -181,7 +182,7 @@ def rgb_crop_for_export(img_obj, undistort_rgb=False):
 
 
 def thermal_preview_key(image, edges=False, edge_params=()):
-    return ('thermal-preview-v2', file_signature(image.path), getattr(image, '_raw_key', None) or
+    return ('thermal-preview-v3', file_signature(image.path), getattr(image, '_raw_key', None) or
             getattr(image, '_data_cache_identity', id(image)),
             tuple(sorted(image.thermal_param.items())), image.tmin_shown, image.tmax_shown,
             image.colormap, image.n_colors, image.user_lim_col_high, image.user_lim_col_low, image.post_process,
@@ -228,7 +229,7 @@ def save_rgb_export(cv_img, source_path, dest_path, file_format='PNG', remove_ex
 # LISTS __________________________________________________
 OUT_LIM = ['continuous', 'black', 'white', 'red']
 OUT_LIM_MATPLOT = ['c', 'k', 'w', 'r']
-POST_PROCESS = ['none', 'denoise - light', 'denoise - medium', 'denoise - strong', 'smooth', 'sharpen', 'sharpen strong', 'sharpen + denoise', 'edge (simple)', 'contours', 'contours blended', 'contours soft']
+POST_PROCESS = ['none', 'denoise - light', 'denoise - medium', 'denoise - strong', 'smooth', 'sharpen', 'sharpen strong', 'sharpen + denoise', 'edge (simple)', *CONTOUR_MODES]
 
 # Add a mapping for common color names to BGR tuples used by OpenCV
 BGR_COLORS = {
@@ -1706,58 +1707,9 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
     elif post_process == 'smooth':
         img_th_smooth = img_thermal.filter(ImageFilter.SMOOTH)
         img_thermal = img_th_smooth
-    elif post_process in ['contours', 'contours blended', 'contours soft']:
-        thermal_normalized_clipped = np.clip(thermal_normalized, 0, 1)
-
-        # Generate a blank canvas to draw contours on, in grayscale for thresholding
-        height, width = thermal_normalized.shape[:2]
-        # contour_canvas = np.zeros((height, width, 3), dtype=np.uint8)
-        contour_canvas = np.full((height, width, 3), 255, dtype=np.uint8)
-
-        # Define specific levels for the contour plot, scaled between 0 and 1
-        levels = np.linspace(0, 1, num=n_colors)
-
-        # Convert thermal_normalized to a suitable format for finding contours
-        thermal_for_contours = np.uint8(255 * thermal_normalized_clipped)  # Use clipped version
-
-        # Iterate over levels to draw contours for each level
-        if not post_process == 'contours soft':
-            for level in levels:
-                # Calculate the corresponding color from the colormap
-                color = custom_cmap(level)[:3]  # Get RGB components, ignore alpha if present
-                color = tuple(int(c * 255) for c in color)  # Convert to BGR for OpenCV, scale to 0-255
-
-                # Threshold image at the current level
-                _, thresh = cv2.threshold(thermal_for_contours, int(level * 255), 255, cv2.THRESH_BINARY)
-                contours, _ = cv2.findContours(thresh, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-
-                # Draw contours on the blank canvas
-                cv2.drawContours(contour_canvas, contours, -1, color, 2)  # Change thickness as needed
-        else:
-            for level in levels:
-                color = custom_cmap(level)[:3]
-                color = tuple(int(c * 255) for c in color)
-
-                _, thresh = cv2.threshold(thermal_for_contours, int(level * 255), 255, cv2.THRESH_BINARY)
-                contours, _ = cv2.findContours(thresh, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-
-                simplified_contours = []
-                for cnt in contours:
-                    epsilon = 0.01 * cv2.arcLength(cnt, True)  # Adjust 0.01 to control simplification
-                    approx = cv2.approxPolyDP(cnt, epsilon, True)
-                    simplified_contours.append(approx)
-
-                cv2.drawContours(contour_canvas, simplified_contours, -1, color, 2)
-
-        # Blend the contour canvas with the original thermal image
-        blended_img = cv2.addWeighted(np.array(img_thermal), 0.3, contour_canvas, 0.7, 0)
-
-        # Save the blended image
-        if post_process == 'contours':
-            img_with_contours = Image.fromarray(contour_canvas)
-        else:
-            img_with_contours = Image.fromarray(blended_img)
-        img_thermal = img_with_contours
+    elif post_process in CONTOUR_MODES:
+        img_thermal = Image.fromarray(render_isotherms(
+            im, np.asarray(img_thermal), custom_cmap, tmin, tmax, n_colors, post_process))
 
 
     # check if edges need to be added (parameter 'edge' is a boolean)
