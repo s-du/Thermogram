@@ -410,8 +410,9 @@ class FusionTempScaleWidget(QWidget):
 
 class HotSpotDialog(QDialog):
     spot_exported = pyqtSignal(list)  # list of QPointF
-    def __init__(self, thermal_image, raw_data, parent=None):
+    def __init__(self, thermal_image, raw_data, parent=None, *, temp_unit='C'):
         super().__init__(parent)
+        self.temp_unit = temp_unit
         self.raw_data = raw_data  # Store the raw temperature data (NumPy array)
         self.thermal_image = thermal_image  # Path or QImage to the thermal JPEG
         self.normalized_data = self.normalize_data(self.raw_data)  # Normalize raw data to [0, 255]
@@ -432,15 +433,19 @@ class HotSpotDialog(QDialog):
 
         # Layout setup
         self.setWindowTitle("Detect Temperature Hot Spots")
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
+        screen = self.screen().availableGeometry()
+        self.resize(min(1060, int(screen.width() * .94)), min(800, int(screen.height() * .9)))
         self.layout = QVBoxLayout()
 
         # Create a QGraphicsView to show the thermal image
         self.graphics_view = ImageGraphicsView(
-            pan_buttons=(Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton)
+            pan_buttons=(Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton),
+            bound_annotation_labels=True,
         )
         self.scene = QGraphicsScene(self)
         self.graphics_view.setScene(self.scene)
-        self.layout.addWidget(self.graphics_view)
+        self.layout.addWidget(self.graphics_view, 1)
 
 
 
@@ -501,10 +506,13 @@ class HotSpotDialog(QDialog):
 
     def normalize_data(self, raw_data):
         """Normalize the raw temperature data to the 0-255 range."""
-        min_val = np.min(raw_data)
-        max_val = np.max(raw_data)
-        normalized = 255 * (raw_data - min_val) / (max_val - min_val)
-        return normalized
+        values = np.asarray(raw_data, dtype=np.float32)
+        valid = np.isfinite(values)
+        if not valid.any():
+            raise ValueError('No valid temperature pixels to analyze')
+        min_val, max_val = float(values[valid].min()), float(values[valid].max())
+        normalized = 255 * (values - min_val) / max(max_val - min_val, 1e-6)
+        return np.where(valid, normalized, np.nan)
 
     def display_image(self):
         # Convert thermal_image to a QPixmap and display it in the QGraphicsView
@@ -516,6 +524,10 @@ class HotSpotDialog(QDialog):
             raise ValueError("Invalid thermal image format")
 
         pixmap = QPixmap.fromImage(image)
+        if pixmap.isNull():
+            raise ValueError('Could not load the thermal preview')
+        raw_height, raw_width = self.raw_data.shape[:2]
+        self._preview_scale = (pixmap.width() / raw_width, pixmap.height() / raw_height)
         self.pixmap_item = QGraphicsPixmapItem(pixmap)
         self.scene.addItem(self.pixmap_item)  # Add the pixmap to the scene
         self.scene.setSceneRect(QRectF(pixmap.rect()))
@@ -552,6 +564,7 @@ class HotSpotDialog(QDialog):
         for spot in self.spot_measurements:
             if spot.text_item:
                 spot.text_item.setVisible(self.show_labels)
+        self.graphics_view.request_annotation_layout()
 
     def toggle_edge_exclusion(self):
         # Toggle exclusion of edge maxima and minima
@@ -566,10 +579,13 @@ class HotSpotDialog(QDialog):
         structure = np.ones((self.structure_size, self.structure_size), dtype=bool)
 
         # Detect local maxima
-        local_max = (self.normalized_data == maximum_filter(self.normalized_data, footprint=structure))
+        valid = np.isfinite(self.normalized_data)
+        local_max = valid & (self.normalized_data == maximum_filter(
+            np.where(valid, self.normalized_data, -np.inf), footprint=structure))
 
         # Detect local minima (inverted maxima detection)
-        local_min = (self.normalized_data == minimum_filter(self.normalized_data, footprint=structure))
+        local_min = valid & (self.normalized_data == minimum_filter(
+            np.where(valid, self.normalized_data, np.inf), footprint=structure))
 
         # Exclude maxima and minima near the edges if requested
         if self.exclude_edges:
@@ -605,6 +621,7 @@ class HotSpotDialog(QDialog):
             for minimum in filtered_minima:
                 x, y = minimum
                 self.add_spot(x, y, color=Qt.GlobalColor.blue)
+        self.graphics_view.request_annotation_layout()
 
     def filter_by_prominence(self, extrema_indices, is_maxima=True):
         """Filter detected maxima or minima based on the prominence value."""
@@ -629,29 +646,27 @@ class HotSpotDialog(QDialog):
 
     def get_surrounding_extrema(self, x, y, structure_size):
         """Calculate the minimum and maximum values around a point based on the structure size."""
-        neighbors = []
-
-        # Adjust the neighborhood size based on structure size
-        for i in range(max(0, x - structure_size), min(self.raw_data.shape[0], x + structure_size + 1)):
-            for j in range(max(0, y - structure_size), min(self.raw_data.shape[1], y + structure_size + 1)):
-                if (i, j) != (x, y):  # Exclude the point itself
-                    neighbors.append(self.normalized_data[i, j])
-
-        if neighbors:
-            return min(neighbors), max(neighbors)
+        x0, y0 = max(0, x - structure_size), max(0, y - structure_size)
+        region = self.normalized_data[x0:min(self.raw_data.shape[0], x + structure_size + 1),
+                                      y0:min(self.raw_data.shape[1], y + structure_size + 1)]
+        valid = np.isfinite(region)
+        valid[x - x0, y - y0] = False  # Exclude the point itself, plus all NoData.
+        neighbors = region[valid]
+        if neighbors.size:
+            return float(neighbors.min()), float(neighbors.max())
         else:
             return self.normalized_data[x, y], self.normalized_data[x, y]
 
     def add_spot(self, x, y, color):
         # Create a QPointF for the spot location
-        qpoint = QPointF(y, x)
+        qpoint = QPointF(y * self._preview_scale[0], x * self._preview_scale[1])
 
         # Create a PointMeas object
         spot = tt.PointMeas(qpoint)
         spot.temp = self.raw_data[x, y]  # Assign the temperature value
 
         # Create the ellipse and text items
-        spot.create_items()
+        spot.create_items(temp_unit=self.temp_unit)
 
         # Set ellipse color
         self.pen.setColor(color)
@@ -661,12 +676,11 @@ class HotSpotDialog(QDialog):
 
         # Add ellipse and text to the scene
         self.scene.addItem(spot.ellipse_item)
-        if self.show_labels:
-            self.scene.addItem(spot.text_item)
+        self.scene.addItem(spot.text_item)
+        spot.text_item.setVisible(self.show_labels)
 
         # Add all items to the scene for future reference
-        spot.all_items.append(spot.ellipse_item)
-        spot.all_items.append(spot.text_item)
+        spot.all_items = [spot.ellipse_item, spot.text_item]
 
         # Store the measurement in the list
         self.spot_measurements.append(spot)
@@ -675,7 +689,8 @@ class HotSpotDialog(QDialog):
         # Remove all previously added items from the scene
         for spot in self.spot_measurements:
             for item in spot.all_items:
-                self.scene.removeItem(item)
+                if item.scene() is self.scene:
+                    self.scene.removeItem(item)
         self.spot_measurements.clear()
 
     def export_all_measurements(self):
@@ -1894,9 +1909,11 @@ class OrthoRoiDialog(QtWidgets.QDialog):
 
     def _set_info_text(self):
         if self._selection_mode == "rectangle":
-            self.info_label.setText("Rectangle mode: click and drag to draw ROI. Set angle then Apply to rotate view.")
+            self.info_label.setText("Press OK to use the full image, or drag a rectangle to select an ROI.")
         else:
-            self.info_label.setText("Polygon mode: left click to add points, right click to close polygon. Set angle then Apply to rotate view.")
+            self.info_label.setText("Press OK to use the full image, or draw a polygon (left click points, right click to close).")
+        self.info_label.setToolTip('Set an angle and click Apply to rotate the selection view. '
+                                   'Transparent and NoData pixels are always excluded from thermal analysis.')
 
     @staticmethod
     def _compute_rotation_affine(src_h, src_w, angle_deg):
@@ -2128,6 +2145,9 @@ class OrthoRoiDialog(QtWidgets.QDialog):
                 )
                 return
 
+        if not self._points_disp and self._rect_disp is None:
+            super().accept()
+            return
         if self._selection_mode == "rectangle":
             if self._rect_disp is None or self._rect_disp.width() < 2 or self._rect_disp.height() < 2:
                 QMessageBox.warning(self, "Invalid ROI", "Please draw a rectangle ROI.")
@@ -2144,6 +2164,8 @@ class OrthoRoiDialog(QtWidgets.QDialog):
 
     def get_mask(self, target_hw):
         target_h, target_w = target_hw
+        if not self._points_disp and self._rect_disp is None:
+            return np.ones((target_h, target_w), dtype=np.uint8)
         mask_disp = np.zeros((self._disp_h, self._disp_w), dtype=np.uint8)
 
         if self._selection_mode == "rectangle":
@@ -2199,9 +2221,11 @@ class OrthoImportDialog(QtWidgets.QDialog):
         form = QFormLayout()
         self.combo_rgb = QComboBox()
         self.combo_th = QComboBox()
-        self.combo_rgb.addItems(self.image_files)
+        self.combo_rgb.addItem('None — thermal only', '')
+        for name in self.image_files:
+            self.combo_rgb.addItem(name, name)
         self.combo_th.addItems(self.image_files)
-        form.addRow("RGB orthomosaic:", self.combo_rgb)
+        form.addRow("RGB orthomosaic (optional):", self.combo_rgb)
         form.addRow("Thermal orthomosaic:", self.combo_th)
 
         self.check_aligned = QCheckBox("Orthos are aligned and have the same resolution")
@@ -2213,7 +2237,7 @@ class OrthoImportDialog(QtWidgets.QDialog):
         self.combo_th_type = QComboBox()
         self.combo_th_type.addItems([
             "Raw thermal TIFF (embedded temperatures)",
-            "White hot image (TIFF/JPG)",
+            "White hot image (PNG/TIFF/JPG)",
         ])
         form.addRow("Thermal source type:", self.combo_th_type)
 
@@ -2231,8 +2255,11 @@ class OrthoImportDialog(QtWidgets.QDialog):
         layout.addLayout(form)
 
         self.label_note = QLabel(
-            "Note: thermal ortho must be raw thermal TIFF or white-hot TIFF/JPG."
+            "RGB is optional. Transparent and NoData pixels are excluded from measurements."
         )
+        self.label_note.setToolTip('Use a raw temperature TIFF or a white-hot PNG/TIFF/JPG. '
+                                   'For a white-hot image, enter the original temperature range in °C. '
+                                   'Black and white pixels without transparency remain valid temperatures.')
         self.label_note.setWordWrap(True)
         layout.addWidget(self.label_note)
 
@@ -2244,18 +2271,26 @@ class OrthoImportDialog(QtWidgets.QDialog):
         layout.addWidget(self.buttonBox)
 
         self.combo_th_type.currentIndexChanged.connect(self._sync_controls)
+        self.combo_rgb.currentIndexChanged.connect(self._sync_controls)
+        self.combo_th.currentIndexChanged.connect(self._suggest_thermal_type)
+        self._suggest_thermal_type()
         self._sync_controls()
 
-    def _sync_controls(self):
+    def _suggest_thermal_type(self, *_):
+        if os.path.splitext(self.combo_th.currentText())[1].lower() in ('.png', '.jpg', '.jpeg'):
+            self.combo_th_type.setCurrentIndex(1)
+
+    def _sync_controls(self, *_):
         white_hot = self.combo_th_type.currentIndex() == 1
         self.edit_tmin.setEnabled(white_hot)
         self.edit_tmax.setEnabled(white_hot)
+        self.check_aligned.setEnabled(bool(self.combo_rgb.currentData()))
 
     def accept(self):
-        rgb_name = self.combo_rgb.currentText()
+        rgb_name = self.combo_rgb.currentData()
         th_name = self.combo_th.currentText()
-        if not rgb_name or not th_name:
-            QMessageBox.warning(self, "Invalid selection", "Please select RGB and Thermal files.")
+        if not th_name:
+            QMessageBox.warning(self, "Invalid selection", "Please select a Thermal file. RGB is optional.")
             return
         if rgb_name == th_name:
             QMessageBox.warning(self, "Invalid selection", "RGB and Thermal files must be different.")
@@ -2268,17 +2303,18 @@ class OrthoImportDialog(QtWidgets.QDialog):
             except ValueError:
                 QMessageBox.warning(self, "Invalid temperatures", "Please provide valid min/max temperatures.")
                 return
-            if tmax <= tmin:
+            if not np.isfinite([tmin, tmax]).all() or tmax <= tmin:
                 QMessageBox.warning(self, "Invalid temperatures", "Max temperature must be greater than min.")
                 return
         super().accept()
 
     def get_options(self):
         th_type = "raw_tiff" if self.combo_th_type.currentIndex() == 0 else "white_hot"
+        rgb_name = self.combo_rgb.currentData()
         opts = {
-            "rgb_path": os.path.join(self.folder_path, self.combo_rgb.currentText()),
+            "rgb_path": os.path.join(self.folder_path, rgb_name) if rgb_name else '',
             "thermal_path": os.path.join(self.folder_path, self.combo_th.currentText()),
-            "aligned_same_resolution": self.check_aligned.isChecked(),
+            "aligned_same_resolution": not rgb_name or self.check_aligned.isChecked(),
             "georeferenced": self.check_georef.isChecked(),
             "thermal_type": th_type,
             "white_hot_tmin": None,
@@ -2575,21 +2611,8 @@ class OrthoAlignmentDialog(QtWidgets.QDialog):
 
     @classmethod
     def transform_temperature_matrix(cls, temp_matrix, target_hw, params):
-        target_h, target_w = target_hw
-        temp = np.asarray(temp_matrix, dtype=np.float32)
-        affine = np.asarray(params.get("affine_matrix", []), dtype=np.float64)
-        if affine.shape != (2, 3):
-            raise ValueError("Missing or invalid affine_matrix in alignment params")
-        finite = temp[np.isfinite(temp)]
-        fill_value = float(np.min(finite)) if finite.size else 0.0
-        return cv2.warpAffine(
-            temp,
-            affine,
-            (target_w, target_h),
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=fill_value,
-        )
+        from tools.orthomosaic import resample_temperature
+        return resample_temperature(temp_matrix, target_hw, affine=params.get('affine_matrix', []))
 
     @classmethod
     def transform_valid_mask(cls, src_shape_hw, target_hw, params):
@@ -3138,9 +3161,11 @@ class DialogSelectImages(QtWidgets.QDialog):
         return sorted({index.row() for index in selected_indexes})
 
 
-def _configure_export_dialog_controls(dialog, rgb_undistort_default=False):
+def _configure_export_dialog_controls(dialog, rgb_undistort_default=False, *,
+                                      annotations_available=None):
     """Normalize export controls shared by single and batch dialogs."""
     dialog.spinBox.setMinimumWidth(84)
+    dialog.spinBox.setMinimum(1)
     dialog.spinBox.setMaximumWidth(120)
     dialog.spinBox.setAlignment(Qt.AlignmentFlag.AlignCenter)
     dialog.spinBox.setSuffix(" x")
@@ -3171,12 +3196,34 @@ def _configure_export_dialog_controls(dialog, rgb_undistort_default=False):
         checkbox.toggled.connect(update_rgb_undistort_visibility)
     update_rgb_undistort_visibility()
 
+    annotations = dialog.checkBox_annotations
+    annotations.setVisible(annotations_available is not None)
+    annotations.setEnabled(bool(annotations_available))
+    if annotations_available is False:
+        annotations.setToolTip('There are no visible annotations on the current image.')
+    # Measurements use the calibrated, undistorted thermal coordinate system.
+    # Preserve the user's plain-export choice when annotations are turned off.
+    plain_undistort = [dialog.checkBox_undis.isChecked()]
+
+    def update_annotation_coordinates(checked):
+        if checked:
+            plain_undistort[0] = dialog.checkBox_undis.isChecked()
+            dialog.checkBox_undis.setChecked(True)
+            dialog.checkBox_undis.setEnabled(False)
+            dialog.checkBox_undis.setToolTip('Annotations require the calibrated thermal coordinate system.')
+        else:
+            dialog.checkBox_undis.setEnabled(True)
+            dialog.checkBox_undis.setChecked(plain_undistort[0])
+            dialog.checkBox_undis.setToolTip('')
+
+    annotations.toggled.connect(update_annotation_coordinates)
+
 
 class DialogSingleImageExport(QtWidgets.QDialog):
     """Batch-style export dialog dedicated to current image only."""
 
     def __init__(self, default_folder, parameters_style, parameters_temp, parameters_radiometric, parent=None,
-                 rgb_undistort_default=False):
+                 rgb_undistort_default=False, annotations_available=True):
         super().__init__(parent)
         basepath = str(config.BASE_DIR)
         basename = 'export_dialog'
@@ -3188,7 +3235,8 @@ class DialogSingleImageExport(QtWidgets.QDialog):
         self.comboBox_naming.addItems(['Rename files', 'Keep IR names', 'Match IR with RGB names'])
         self.comboBox_img_format.addItems(['PNG', 'JPG'])
         self.comboBox_export_mode.addItems(['Use current image settings', 'Use individual image settings'])
-        _configure_export_dialog_controls(self, rgb_undistort_default)
+        _configure_export_dialog_controls(self, rgb_undistort_default,
+                                          annotations_available=annotations_available)
 
         # Hide multi-image selection widgets (single active image only)
         self.listView.hide()
@@ -3668,6 +3716,10 @@ class MeasLineDialog(QtWidgets.QDialog):
         loadUi(uifile, self)
 
         self.setWindowTitle('Polyline Measurement' if polyline is not None else 'Line Measurement')
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
+        screen = self.screen().availableGeometry()
+        self.resize(min(1100, int(screen.width() * .94)), min(700, int(screen.height() * .9)))
+        self.horizontalLayout.setStretch(0, 1)
         self.temp_unit = temp_unit
         self.polyline = polyline
 
@@ -3686,7 +3738,9 @@ class MeasLineDialog(QtWidgets.QDialog):
         # Plotting Area
         self.figure = Figure(figsize=(width, height), dpi=dpi, constrained_layout=True)
         self.canvas = FigureCanvas(self.figure)
-        self.verticalLayout_2.addWidget(self.canvas)
+        self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.canvas.setMinimumSize(min(350, int(screen.width() * .4)), min(280, int(screen.height() * .4)))
+        self.verticalLayout_2.addWidget(self.canvas, 1)
 
         ax = self.figure.add_subplot()
         self.axes = ax
@@ -3762,6 +3816,9 @@ class MeasLineDialog(QtWidgets.QDialog):
             borderpad=1,
             labelspacing=0.5
         )
+        self.canvas.mpl_connect('resize_event', self._resize_profile_legend)
+        self._legend_columns = max(1, min(3, len(labels)))
+        self._resize_profile_legend()
 
         # add table model for data
         self.model = wid.TableModel(self.highlights)
@@ -3776,6 +3833,20 @@ class MeasLineDialog(QtWidgets.QDialog):
         self.buttonBox.rejected.connect(self.reject)
 
         self.create_connections()
+
+    def _resize_profile_legend(self, event=None):
+        # External legends wrap at narrow widths instead of squeezing the axes
+        # or extending past the figure. Re-evaluate after Qt's initial layout.
+        count = len(self.axes.get_legend_handles_labels()[1])
+        columns = max(1, min(count, 3, self.canvas.width() // 240))
+        if columns != self._legend_columns:
+            # Matplotlib's set_ncols only changes metadata; rebuilding the
+            # legend is required to actually reflow its packed layout.
+            self.legend = self.axes.legend(loc='lower center', bbox_to_anchor=(.5, 1.02),
+                ncol=columns, fontsize=9, frameon=True, facecolor='white', edgecolor='black',
+                framealpha=.9, borderpad=.5, labelspacing=.5)
+            self._legend_columns = columns
+        self.canvas.draw_idle()
 
     def create_connections(self):
         pass

@@ -81,6 +81,10 @@ def _current_samples(image, annotation, kind):
         if kind in ('Polygon', 'Segmentation'):
             return np.asarray(snapshot.data_roi), snapshot.region_mask
         return np.asarray(snapshot.data_roi)
+    return _stored_samples(annotation, kind)
+
+
+def _stored_samples(annotation, kind):
     if kind == 'Spot':
         return np.asarray([annotation.temp])
     if kind in ('Polygon', 'Segmentation'):
@@ -88,9 +92,15 @@ def _current_samples(image, annotation, kind):
     return np.asarray(annotation.data_roi)
 
 
-def snapshot_measurements(images, picture_names=None):
-    """Collect all measurement types, including hidden ones, without lazy loads."""
+def snapshot_measurements(images, picture_names=None, *, annotations=None, resample=True):
+    """Collect measurements without lazy loads; optionally restrict to a selection.
+
+    The live inspector uses already-refreshed stored samples, avoiding geometry
+    rasterization on the GUI thread. Project Analytics keeps resampling current
+    loaded data by default for backwards compatibility.
+    """
     records = []
+    selected = None if annotations is None else {id(annotation) for annotation in annotations}
     names = picture_names or []
     paths = [str(getattr(image, 'path', '')) for image in images]
     # Disambiguate identical flight filenames even without the main UI labels.
@@ -106,10 +116,13 @@ def snapshot_measurements(images, picture_names=None):
         picture = picture or f'Picture {image_index + 1}'
         for kind, field in MEASUREMENT_TYPES:
             for number, annotation in enumerate(getattr(image, field, []), 1):
+                if selected is not None and id(annotation) not in selected:
+                    continue
                 issue = ''
                 region_mask = None
                 try:
-                    samples = _current_samples(image, annotation, kind)
+                    samples = (_current_samples(image, annotation, kind) if resample else
+                               _stored_samples(annotation, kind))
                     if kind in ('Polygon', 'Segmentation'):
                         samples, region_mask = samples
                         region_mask = np.asarray(region_mask, dtype=bool).view()
@@ -171,6 +184,28 @@ def calculate_statistics(records, cancelled=lambda: False, progress=lambda *_: N
             std=float(np.sqrt(max(0., m2 / count))) if count else None))
         progress(index + 1, len(records))
     return result
+
+
+def combined_statistics(records):
+    """Pool selected measurements by sample count, without concatenating ROIs.
+
+    An overlapping pixel contributes once for each selected measurement, just
+    as it does in the individual distributions. Non-finite samples are excluded.
+    """
+    count, mean, m2 = 0, 0., 0.
+    valid = [record for record in records if record.valid_count]
+    for record in valid:
+        n = record.valid_count
+        total = count + n
+        delta = record.mean - mean
+        m2 += record.std ** 2 * n + delta ** 2 * count * n / total
+        mean += delta * n / total
+        count = total
+    return dict(valid_count=count, pixels=sum(record.pixels for record in records),
+                mean=mean if count else None,
+                minimum=min((record.minimum for record in valid), default=None),
+                maximum=max((record.maximum for record in valid), default=None),
+                std=float(np.sqrt(max(0., m2 / count))) if count else None)
 
 
 @dataclass

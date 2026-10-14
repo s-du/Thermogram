@@ -53,7 +53,8 @@ out/
 output/
 
 # Test + runtime artifacts
-tests/
+tests/*
+!tests/test_measurement_inspector.py
 tests/_runtime/*
 !tests/_runtime/.gitkeep
 

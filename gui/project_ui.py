@@ -229,10 +229,14 @@ class ProjectController(QObject):
         w = self.window
         selected = w.viewer.selected_annotation
         selected_key = None
+        selected_keys = []
+        selected_ids = {id(annotation) for annotation in w._selected_measurements()}
         for kind, field in store.ANNOTATIONS.items():
             for index, annotation in enumerate(getattr(w.work_image, field, [])):
                 if annotation is selected:
                     selected_key = [kind, index]
+                if id(annotation) in selected_ids:
+                    selected_keys.append([kind, index])
         session = {
             'active_image': w.active_image, 'current_view': w.comboBox_view.currentIndex(),
             'viewer_tab': w.tabWidget.currentIndex(), 'temp_unit': w.temp_unit,
@@ -241,6 +245,9 @@ class ProjectController(QObject):
             'global': {name: store.json_value(getattr(w, name)) for name in GLOBAL_FIELDS},
             'measurement_color': w.viewer.pen_meas.color().name(QColor.NameFormat.HexArgb),
             'selected_annotation': selected_key,
+            'selected_annotations': selected_keys,
+            'processing_tab': w.processing_tabs.currentIndex(),
+            'measurement_splitter': w.measurement_splitter.sizes(),
             'selected_pictures': w.picture_navigation.selected_rows(),
             'thumbnail_size': w.picture_navigation.size_slider.value(),
             'summary_open': w.picture_navigation.summary_toggle.isChecked(),
@@ -505,6 +512,16 @@ class ProjectController(QObject):
         if selected is not None and (not isinstance(selected, list) or len(selected) != 2
                                     or selected[0] not in store.ANNOTATIONS or type(selected[1]) is not int):
             raise ValueError('Invalid saved measurement selection')
+        selections = session.get('selected_annotations', [])
+        if not isinstance(selections, list) or any(not isinstance(key, list) or len(key) != 2
+                or key[0] not in store.ANNOTATIONS or type(key[1]) is not int for key in selections):
+            raise ValueError('Invalid saved measurement selections')
+        if type(session.get('processing_tab', 0)) is not int or not 0 <= session.get('processing_tab', 0) < w.processing_tabs.count():
+            raise ValueError('Invalid saved processing tab')
+        sizes = session.get('measurement_splitter', [])
+        if not isinstance(sizes, list) or (sizes and (len(sizes) != 2 or
+                any(type(size) is not int or not 0 <= size <= 100000 for size in sizes))):
+            raise ValueError('Invalid saved measurement panel sizes')
         if not isinstance(session.get('selected_pictures', []), list):
             raise ValueError('Invalid picture selection')
         values = session.get('global', {})
@@ -585,6 +602,14 @@ class ProjectController(QObject):
                 w.restoreGeometry(QByteArray.fromBase64(session['geometry'].encode('ascii')))
             if session.get('docks'):
                 w.restoreState(QByteArray.fromBase64(session['docks'].encode('ascii')))
+            # Older projects had three separate tabified docks. Their empty
+            # compatibility shells must not reappear after restoring Qt state.
+            for dock in (w.dockWidget_3, w.dockWidget_edge):
+                w.removeDockWidget(dock)
+                dock.hide()
+            w.processing_tabs.setCurrentIndex(session.get('processing_tab', 0))
+            if session.get('measurement_splitter'):
+                w.measurement_splitter.setSizes(session['measurement_splitter'])
         finally:
             del blockers
         w.picture_navigation._toggle_image_summary(session.get('summary_open', True))
@@ -592,6 +617,7 @@ class ProjectController(QObject):
         self.pending_single, self.pending_dual = session.get('single_view', {}), session.get('dual_view', {}) if w.has_rgb else None
         self.desired_view = max(0, min(session.get('current_view', 0), w.comboBox_view.count() - 1))
         self.selected_key = session.get('selected_annotation')
+        self.selected_keys = session.get('selected_annotations', [self.selected_key] if self.selected_key else [])
         selection = w.picture_navigation.view.selectionModel()
         selection.clearSelection()
         for row in session.get('selected_pictures', []):
@@ -642,11 +668,14 @@ class ProjectController(QObject):
             view.centerOn(QPointF(state['focus'][0] * rect.width(), state['focus'][1] * rect.height()))
             view.request_annotation_layout()
         self.pending_single = None
-        if self.selected_key:
-            kind, index = self.selected_key
+        selected, primary = [], None
+        for kind, index in self.selected_keys:
             annotations = getattr(self.window.work_image, store.ANNOTATIONS.get(kind, ''), [])
-            if type(index) is int and 0 <= index < len(annotations):
-                self.window.select_annotation(annotations[index])
+            if 0 <= index < len(annotations):
+                selected.append(annotations[index])
+                if [kind, index] == self.selected_key:
+                    primary = annotations[index]
+        self.window.select_annotations(selected, primary)
         self.finish_restore()
 
     def dual_ready(self):

@@ -222,6 +222,16 @@
       </widget>
      </item>
      <item>
+      <widget class="QCheckBox" name="checkBox_annotations">
+       <property name="text">
+        <string>Include annotations</string>
+       </property>
+       <property name="toolTip">
+        <string>Include visible measurements and temperature markers on the thermal image and its compositions. Hidden annotations remain hidden. Raw temperature TIFFs and RGB-only images are not annotated.</string>
+       </property>
+      </widget>
+     </item>
+     <item>
       <widget class="QCheckBox" name="checkBox">
        <property name="text">
         <string>Remove Exif</string>

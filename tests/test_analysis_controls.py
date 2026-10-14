@@ -45,7 +45,7 @@ class AnalysisControlTests(QtTests):
         self.viewer.set_thermal_data(self.raw)
         self.window.resize(1500, 950)
         self.window.show()
-        self.window.dockWidget_3.raise_()
+        self.window.show_processing_tab('Measurements')
         self.app.processEvents()
         for action in (self.window.actionLine_meas, self.window.actionRectangle_meas,
                        self.window.actionSpot_meas, self.window.actionPolyline_meas,
@@ -192,6 +192,17 @@ class AnalysisControlTests(QtTests):
         rect = point.text_item.deviceTransform(self.viewer.viewportTransform()).mapRect(point.text_item.boundingRect())
         QTest.mouseClick(self.viewer.viewport(), Qt.MouseButton.LeftButton, pos=rect.center().toPoint())
         self.assertIs(self.viewer.selected_annotation, point)
+
+    def test_ctrl_click_in_viewer_adds_and_toggles_measurement_selection(self):
+        point, line, *_ = self.add_examples()
+        self.window.select_annotation(line)
+        position = self.viewer.mapFromScene(QPointF(100, 100))
+        QTest.mouseClick(self.viewer.viewport(), Qt.MouseButton.LeftButton,
+                         modifier=Qt.KeyboardModifier.ControlModifier, pos=position)
+        self.assertEqual({id(a) for a in self.window._selected_measurements()}, {id(point), id(line)})
+        QTest.mouseClick(self.viewer.viewport(), Qt.MouseButton.LeftButton,
+                         modifier=Qt.KeyboardModifier.ControlModifier, pos=position)
+        self.assertEqual(self.window._selected_measurements(), [line])
 
     def test_stroke_picking_tolerance_is_screen_scaled_after_zoom(self):
         _, line, *_ = self.add_examples()

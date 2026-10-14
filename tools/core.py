@@ -963,6 +963,24 @@ class OrthoProcessedIm(ProcessedIm):
             raise ValueError("Ortho temperature matrix must be 2D")
 
         h, w = temp_matrix_c.shape[:2]
+        if min(h, w) < 1:
+            raise ValueError('Ortho temperature matrix must not be empty')
+        valid = np.isfinite(temp_matrix_c)
+        if valid_mask is not None:
+            vm = np.asarray(valid_mask, dtype=np.uint8)
+            if vm.ndim != 2:
+                raise ValueError('Ortho validity mask must be 2D')
+            if vm.shape != (h, w):
+                vm = cv2.resize(vm, (w, h), interpolation=cv2.INTER_NEAREST)
+            valid &= vm > 0
+        if not valid.any():
+            raise ValueError('Ortho image has no valid thermal pixels')
+        # All measurements consume raw arrays, not a separate display mask.
+        # Canonical NaN gaps keep every annotation/analytics/3D path consistent.
+        # Copy only if needed; preserve caller data and readonly project arrays.
+        if np.any(~valid & ~np.isnan(temp_matrix_c)):
+            temp_matrix_c = temp_matrix_c.copy()
+            temp_matrix_c[~valid] = np.nan
         dummy_model = SimpleNamespace(
             zoom=1.0,
             x_offset=0.0,
@@ -988,13 +1006,7 @@ class OrthoProcessedIm(ProcessedIm):
         self.ortho_georeferenced = bool(georeferenced)
         self.raw_data = temp_matrix_c
         self.raw_data_undis = temp_matrix_c
-        if valid_mask is None:
-            self.ortho_valid_mask = np.ones((h, w), dtype=np.uint8)
-        else:
-            vm = np.asarray(valid_mask, dtype=np.uint8)
-            if vm.shape[:2] != (h, w):
-                vm = cv2.resize(vm, (w, h), interpolation=cv2.INTER_NEAREST)
-            self.ortho_valid_mask = vm
+        self.ortho_valid_mask = valid.astype(np.uint8)
         self.dim_undis_ir = (w, h)
         self.tmin = float(np.nanmin(temp_matrix_c))
         self.tmax = float(np.nanmax(temp_matrix_c))

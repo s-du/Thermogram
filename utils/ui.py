@@ -187,7 +187,7 @@ def annotation_marker(anchor, radius=2):
     return configure_annotation_item(marker)
 
 
-def layout_annotation_labels(scene, scene_to_device, device_bounds=None):
+def layout_annotation_labels(scene, scene_to_device, device_bounds=None, *, keep_inside=False):
     """Place labels near their anchors without collisions, in viewport/export pixels."""
     if scene is None:
         return
@@ -241,6 +241,11 @@ def layout_annotation_labels(scene, scene_to_device, device_bounds=None):
     for label, anchor in zip(labels, anchors):
         body = label.boundingRect()
         width, height = body.width(), body.height()
+        if keep_inside and device_bounds.isValid() and not device_bounds.adjusted(-4, -4, 4, 4).contains(anchor):
+            # Do not drag off-screen measurements' labels onto a viewport edge.
+            # Reset any previous clamped offset so the tag stays by its sample.
+            label.set_offset(6, -height - 6 if label.placement == 'above' else 6)
+            continue
         best = None
         found = False
         for ring in range(max(4, min(12, len(labels)))):
@@ -257,6 +262,12 @@ def layout_annotation_labels(scene, scene_to_device, device_bounds=None):
             candidates += [(gap_x, -height / 2), (-width - gap_x, -height / 2)]
             for x, y in candidates:
                 rect = body.translated(anchor + QPointF(x, y))
+                if keep_inside and device_bounds.isValid():
+                    left = max(device_bounds.left(), min(rect.left(), device_bounds.right() - width))
+                    top = max(device_bounds.top(), min(rect.top(), device_bounds.bottom() - height))
+                    x += left - rect.left()
+                    y += top - rect.top()
+                    rect.moveTopLeft(QPointF(left, top))
                 padded = rect.adjusted(-2, -2, 2, 2)
                 nearby = {index for cell in cell_keys(padded) for index in bins.get(cell, ())}
                 overlap = sum(area(padded.intersected(obstacles[index])) for index in sorted(nearby))
@@ -303,6 +314,7 @@ class ImageGraphicsView(QGraphicsView):
         pan_buttons=(Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton),
         auto_fit=True,
         zoom_factor=1.2,
+        bound_annotation_labels=False,
     ):
         super().__init__(parent)
         self._pan_buttons = tuple(pan_buttons)
@@ -310,8 +322,29 @@ class ImageGraphicsView(QGraphicsView):
         self._zoom_factor = float(zoom_factor)
         self._user_zoomed = False
         self._is_panning = False
+        self._bound_annotation_labels = bool(bound_annotation_labels)
+        self._annotation_layout_pending = False
         self._last_pan_pos = QPoint()
         configure_graphics_view(self)
+        self.horizontalScrollBar().valueChanged.connect(self.request_annotation_layout)
+        self.verticalScrollBar().valueChanged.connect(self.request_annotation_layout)
+
+    def request_annotation_layout(self, *_):
+        if not self._annotation_layout_pending:
+            self._annotation_layout_pending = True
+            QTimer.singleShot(0, self.layout_annotations)
+
+    def layout_annotations(self):
+        self._annotation_layout_pending = False
+        scene = self.scene()
+        bounds = None
+        if scene is not None and self._bound_annotation_labels:
+            # Keep screen-sized text in the visible image, not in letterboxing
+            # or beyond a viewport edge after zooming/panning.
+            bounds = self.viewportTransform().mapRect(scene.sceneRect()).intersected(
+                QRectF(self.viewport().rect()).adjusted(3, 3, -3, -3))
+        layout_annotation_labels(scene, self.viewportTransform(), bounds,
+                                 keep_inside=self._bound_annotation_labels)
 
     def mark_content_changed(self):
         self._user_zoomed = False
@@ -336,7 +369,7 @@ class ImageGraphicsView(QGraphicsView):
         self.resetTransform()
         super().fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
         self._user_zoomed = False
-        layout_annotation_labels(scene, self.viewportTransform())
+        self.layout_annotations()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -347,6 +380,7 @@ class ImageGraphicsView(QGraphicsView):
         super().resizeEvent(event)
         if self._auto_fit and not self._user_zoomed:
             QTimer.singleShot(0, self._fit_if_unzoomed)
+        self.request_annotation_layout()
 
     def wheelEvent(self, event):
         if self.scene() is None or self.scene().sceneRect().isNull():
@@ -362,7 +396,7 @@ class ImageGraphicsView(QGraphicsView):
         if 0.01 <= prospective <= 100.0:
             self.scale(factor, factor)
             self._user_zoomed = True
-            layout_annotation_labels(self.scene(), self.viewportTransform())
+            self.layout_annotations()
         event.accept()
 
     def mousePressEvent(self, event):

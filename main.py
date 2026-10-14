@@ -49,8 +49,10 @@ import resources as res
 from gui import dialogs as dia
 from gui.import_dialog import FolderImportDialog, ImportBuildWorker, ImportSourceDialog
 from gui.analytics_dialog import AnalyticsDialog
+from gui.measurement_inspector import MeasurementInspector
 
 from tools import thermal_tools as tt
+from tools.orthomosaic import load_temperature_raster, resample_temperature
 from tools.report_tools import create_word_report
 from utils.config import config, thermal_config
 from utils.logger import info, error, debug, warning
@@ -58,7 +60,7 @@ from utils.exceptions import ThermogramError, FileOperationError
 from utils.ui import annotation_export_layout, apply_application_font
 from utils.toolbar import configure_main_toolbar
 from utils.picture_navigation import PictureNavigationWidget
-from utils.annotations import measurement_items
+from utils.annotations import measurement_items, render_annotation_overlay
 from tools.import_catalog import compact_image_metadata
 from tools.processing_cache import cache_for_image
 from utils.background import LatestJobRunner
@@ -581,14 +583,13 @@ class DroneIrWindow(QMainWindow):
             return
         self.tabWidget.setCurrentIndex(0)
         self.comboBox_view.setCurrentIndex(0)
-        self.dockWidget_3.show()
-        self.dockWidget_3.raise_()
+        self.show_processing_tab('Measurements')
         self.select_annotation(annotation)
 
     def _setup_ortho_action(self) -> None:
         """Create and place orthomosaic loading action in File menu/toolbar."""
         self.actionLoad_orthomosaic = QAction("Load Ortho Folder", self)
-        self.actionLoad_orthomosaic.setToolTip("Load RGB + thermal orthomosaic pair")
+        self.actionLoad_orthomosaic.setToolTip("Load a thermal orthomosaic, optionally paired with RGB")
         if hasattr(self, "menuFile") and self.menuFile is not None:
             self.menuFile.insertAction(self.actionSave_Image, self.actionLoad_orthomosaic)
         if hasattr(self, "toolBar") and self.toolBar is not None:
@@ -613,6 +614,9 @@ class DroneIrWindow(QMainWindow):
             content = dock.widget()
             if content is None:
                 continue
+
+            if isinstance(content, QTabWidget):
+                continue  # Processing tabs each own their scroll behavior.
 
             # Skip if already wrapped.
             if isinstance(content, QScrollArea):
@@ -757,28 +761,72 @@ class DroneIrWindow(QMainWindow):
                 self.removeDockWidget(merged_dock)
                 merged_dock.hide()
 
-        # Rename main dock after consolidation.
-        if hasattr(self, "dockWidget") and self.dockWidget is not None:
-            self.dockWidget.setWindowTitle("Temperature")
+        self._setup_processing_dock()
 
-        # Group remaining docks on the right side as tabs.
-        docks_to_tab = [
-            getattr(self, "dockWidget", None),       # Temperature (includes range/palette/radiometric/visual)
-            getattr(self, "dockWidget_3", None),     # Analysis
-            getattr(self, "dockWidget_edge", None),  # Edge mix
-        ]
-        docks_to_tab = [d for d in docks_to_tab if d is not None]
-        if not docks_to_tab:
-            return
+    def _setup_processing_dock(self):
+        """One dock title with distinct processing, measurement and image-note tabs."""
+        diagnostics = QWidget()
+        diagnostics.setObjectName('diagnosticsTab')
+        diagnostic_layout = QVBoxLayout(diagnostics)
+        self.diagnostics_image_name = QLabel('No picture selected')
+        self.diagnostics_image_name.setWordWrap(True)
+        diagnostic_layout.addWidget(self.diagnostics_image_name)
+        # Keep the existing editor and signals: remarks still belong to images,
+        # and remain compatible with project saves and report generation.
+        for widget in (self.label_11, self.plainTextEdit_remarks, self.checkBox_report):
+            self.verticalLayout.removeWidget(widget)
+            diagnostic_layout.addWidget(widget)
+        self.label_11.setText('Image remarks')
+        self.plainTextEdit_remarks.setPlaceholderText('Notes about this picture…')
+        self.plainTextEdit_remarks.setToolTip('Saved with the current picture, not with the selected measurement.')
+        self.plainTextEdit_remarks.setMinimumHeight(140)
+        self.plainTextEdit_remarks.setEnabled(False)
+        self.checkBox_report.setEnabled(False)
+        diagnostic_layout.addStretch(1)
 
-        for dock in docks_to_tab:
-            self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
-            dock.show()
+        self.measurement_inspector = MeasurementInspector(self)
+        self.measurement_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.measurement_splitter.setObjectName('measurementSplitter')
+        self.verticalLayout.removeWidget(self.treeView)
+        self.measurement_splitter.addWidget(self.treeView)
+        self.measurement_splitter.addWidget(self.measurement_inspector)
+        self.measurement_splitter.setChildrenCollapsible(False)
+        self.measurement_splitter.setStretchFactor(0, 1)
+        self.measurement_splitter.setStretchFactor(1, 3)
+        self.treeView.setMinimumHeight(110)
+        self.verticalLayout.addWidget(self.measurement_splitter, 1)
+        self.horizontalLayout_16.setContentsMargins(0, 0, 0, 0)
+        self.horizontalLayout_16.setAlignment(Qt.AlignmentFlag.AlignLeft)
 
-        base = docks_to_tab[0]
-        for dock in docks_to_tab[1:]:
-            self.tabifyDockWidget(base, dock)
-        base.raise_()
+        temperature = self.dockWidget.widget()
+        measurements = self.dockWidget_3.widget()
+        edge = self.dockWidget_edge.widget()
+        self.processing_tabs = QTabWidget(self)
+        self.processing_tabs.setObjectName('processingTabs')
+        self.processing_tabs.setDocumentMode(True)
+        self.processing_tabs.setUsesScrollButtons(True)
+        for title, page in (('Temperature', temperature), ('Measurements', measurements),
+                            ('Edge mix', edge), ('Diagnostics', diagnostics)):
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setWidget(page)
+            self.processing_tabs.addTab(scroll, title)
+        self.dockWidget.setWidget(self.processing_tabs)
+        self.dockWidget.setWindowTitle('Processing/Analysis')
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.dockWidget)
+        for dock in (self.dockWidget_3, self.dockWidget_edge):
+            self.removeDockWidget(dock)
+            dock.hide()
+        self.dockWidget.show()
+
+    def show_processing_tab(self, title):
+        for index in range(self.processing_tabs.count()):
+            if self.processing_tabs.tabText(index) == title:
+                self.processing_tabs.setCurrentIndex(index)
+                break
+        self.dockWidget.show()
+        self.dockWidget.raise_()
 
     def initialize_variables(self):
         """Initialize instance variables with default values.
@@ -839,6 +887,9 @@ class DroneIrWindow(QMainWindow):
             # list images classes (where to store all measurements and annotations)
             self.images = []
             self.work_image = None
+            if hasattr(self, 'measurement_inspector'):
+                self.measurement_inspector.clear()
+                self._update_diagnostics_state()
 
             # histogram
             self.hist_canvas = None
@@ -891,8 +942,10 @@ class DroneIrWindow(QMainWindow):
                 self.treeView.customContextMenuRequested.connect(self.onContextMenu)
                 self.model.itemChanged.connect(self._measurement_visibility_changed)
                 self.treeView.selectionModel().currentChanged.connect(self._measurement_selection_changed)
+                self.treeView.selectionModel().selectionChanged.connect(self._measurement_selection_changed)
                 self.treeView.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-                self.treeView.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+                self.treeView.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+                self.treeView.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
                 self._syncing_annotation_selection = False
             self._rebuild_measurement_tree()
         except Exception as e:
@@ -953,7 +1006,7 @@ class DroneIrWindow(QMainWindow):
             self.viewer.endDrawing_polygon_meas.connect(self.add_polygon_meas)
             self.viewer.toolHint.connect(lambda text: self.update_progress(text=text))
             self.viewer.toolCancelled.connect(self.hand_pan)
-            self.viewer.annotationClicked.connect(self.select_annotation)
+            self.viewer.annotationClicked.connect(self._viewer_annotation_clicked)
             self.viewer.photoChanged.connect(self._sync_session_actions)
             self.dual_viewer.imagesChanged.connect(self._sync_session_actions)
 
@@ -1647,7 +1700,7 @@ class DroneIrWindow(QMainWindow):
         self._append_measurement_to_tree(line_cat[0], new_line_annot)
 
         # bring data figure
-        dialog = dia.MeasLineDialog(new_line_annot.data_roi, temp_unit=self.temp_unit)
+        dialog = dia.MeasLineDialog(new_line_annot.data_roi, temp_unit=self.temp_unit, parent=self)
         if dialog.exec():
             pass
 
@@ -1796,7 +1849,8 @@ class DroneIrWindow(QMainWindow):
             if getattr(self.work_image, '_measurement_data_dirty', False):
                 self.refresh_measurements_from_raw_data()
             ensure_annotation_items(self.work_image, self.temp_unit)
-        selected = self.viewer.selected_annotation
+        selected = self._selected_measurements()
+        primary = self.viewer.selected_annotation
         self.viewer.clean_scene()
         self._refresh_navigation_annotations()
         self._rebuild_measurement_tree()
@@ -1807,7 +1861,8 @@ class DroneIrWindow(QMainWindow):
                     if item is not None:
                         self.viewer.add_item_from_annot(item)
         self.viewer.register_annotations(annotations)
-        self.select_annotation(selected)
+        self.select_annotations(selected, primary)
+        self._update_diagnostics_state()
 
     def _current_annotations(self):
         return [annotation for field in MEASUREMENT_FIELDS.values()
@@ -1885,25 +1940,68 @@ class DroneIrWindow(QMainWindow):
                     self._category_preferences()[item.parent().text()] = item.parent().checkState() == Qt.CheckState.Checked
         self.viewer.apply_annotation_visibility()
 
-    def _measurement_selection_changed(self, current, previous):
+    def _selected_measurements(self):
+        selected = []
+        seen = set()
+        current_ids = {id(annotation) for annotation in self._current_annotations()}
+        for index in self.treeView.selectionModel().selectedRows():
+            item = self.model.itemFromIndex(index)
+            candidates = ([item.annotation] if hasattr(item, 'annotation') else
+                          [item.child(row).annotation for row in range(item.rowCount())])
+            for annotation in candidates:
+                identity = id(annotation)
+                if identity in current_ids and identity not in seen:
+                    seen.add(identity)
+                    selected.append(annotation)
+        return selected
+
+    def _measurement_selection_changed(self, *_):
         if self._syncing_annotation_selection:
             return
-        item = self.model.itemFromIndex(current)
-        self.viewer.set_selected_annotation(getattr(item, 'annotation', None))
+        selected = self._selected_measurements()
+        item = self.model.itemFromIndex(self.treeView.currentIndex())
+        primary = getattr(item, 'annotation', None)
+        self.viewer.set_selected_annotations(selected, primary)
+        self._update_measurement_inspector(selected)
+
+    def _update_measurement_inspector(self, selected=None):
+        if hasattr(self, 'measurement_inspector'):
+            self.measurement_inspector.set_selection(self.work_image,
+                self._selected_measurements() if selected is None else selected, self.temp_unit)
+
+    def _viewer_annotation_clicked(self, annotation):
+        modifiers = QApplication.keyboardModifiers()
+        if annotation is not None and modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier):
+            selected = self._selected_measurements()
+            if modifiers & Qt.KeyboardModifier.ControlModifier and any(a is annotation for a in selected):
+                selected = [a for a in selected if a is not annotation]
+            elif not any(a is annotation for a in selected):
+                selected.append(annotation)
+            self.select_annotations(selected, annotation)
+        else:
+            self.select_annotation(annotation)
 
     def select_annotation(self, annotation):
+        self.select_annotations([] if annotation is None else [annotation], annotation)
+
+    def select_annotations(self, annotations, primary=None):
         self._syncing_annotation_selection = True
         try:
-            item = self._annotation_tree_items.get(id(annotation)) if annotation is not None else None
+            items = [self._annotation_tree_items[id(annotation)] for annotation in annotations
+                     if id(annotation) in self._annotation_tree_items]
             selection = self.treeView.selectionModel()
-            if item is not None:
-                selection.setCurrentIndex(item.index(), QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            selection.clear()
+            for item in items:
+                selection.select(item.index(), QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+            if items:
+                item = next((item for item in items if item.annotation is primary), items[0])
+                selection.setCurrentIndex(item.index(), QItemSelectionModel.SelectionFlag.NoUpdate)
                 self.treeView.scrollTo(item.index())
-            else:
-                selection.clear()
-            self.viewer.set_selected_annotation(annotation if item is not None else None)
+            selected = [item.annotation for item in items]
+            self.viewer.set_selected_annotations(selected, primary)
         finally:
             self._syncing_annotation_selection = False
+        self._update_measurement_inspector(selected)
 
     def hide_temperature_markers(self, hidden):
         self.viewer.temperature_markers_hidden = hidden
@@ -1919,6 +2017,8 @@ class DroneIrWindow(QMainWindow):
             return
         if refresh_measurement_data(image, self.temp_unit) and image is self.work_image:
             ensure_annotation_items(image, self.temp_unit)
+        if image is self.work_image:
+            self._update_measurement_inspector()
 
     def change_meas_color(self):
         self.viewer.change_meas_color()
@@ -1991,7 +2091,7 @@ class DroneIrWindow(QMainWindow):
                     interest = self.images[self.active_image].meas_line_list[i]
 
                     # bring data 2d figure
-                    dialog = dia.MeasLineDialog(interest.data_roi, temp_unit=self.temp_unit)
+                    dialog = dia.MeasLineDialog(interest.data_roi, temp_unit=self.temp_unit, parent=self)
                     if dialog.exec():
                         pass
         if 'rect' in lookup_text:
@@ -2010,13 +2110,25 @@ class DroneIrWindow(QMainWindow):
     # LOAD AND SAVE ACTIONS ______________________________________________________________________________
     def toggle_report_inclusion(self, state):
         """Update the current image's include_in_report property based on checkbox state"""
-        if hasattr(self, 'work_image'):
-            self.work_image.include_in_report = (state == Qt.CheckState.Checked)
+        if self.work_image is not None:
+            self.work_image.include_in_report = (state == Qt.CheckState.Checked or state == Qt.CheckState.Checked.value)
             
     def save_remarks(self):
         """Save the remarks text to the current image"""
-        if hasattr(self, 'work_image') and hasattr(self, 'plainTextEdit_remarks'):
+        if self.work_image is not None and hasattr(self, 'plainTextEdit_remarks'):
             self.work_image.remarks = self.plainTextEdit_remarks.toPlainText()
+
+    def _update_diagnostics_state(self):
+        if not hasattr(self, 'diagnostics_image_name'):
+            return
+        image = self.work_image
+        self.plainTextEdit_remarks.setEnabled(image is not None)
+        self.checkBox_report.setEnabled(image is not None)
+        self.diagnostics_image_name.setText(Path(image.path).name if image is not None else 'No picture selected')
+        if image is None:
+            with QSignalBlocker(self.plainTextEdit_remarks), QSignalBlocker(self.checkBox_report):
+                self.plainTextEdit_remarks.clear()
+                self.checkBox_report.setChecked(False)
             
     def update_image_info_label(self):
         """Update the image info label with EXIF data from the current image"""
@@ -2215,53 +2327,22 @@ class DroneIrWindow(QMainWindow):
 
     @staticmethod
     def _load_whitehot_or_raw_temperature(path, thermal_type, tmin=None, tmax=None):
-        with Image.open(path) as im:
-            if thermal_type == "white_hot":
-                arr = np.array(im)
-                if arr.ndim == 3:
-                    if arr.shape[2] == 4:
-                        gray = cv2.cvtColor(arr, cv2.COLOR_RGBA2GRAY)
-                    elif arr.shape[2] == 3:
-                        gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
-                    else:
-                        gray = arr[..., 0]
-                elif arr.ndim == 2:
-                    gray = arr
-                else:
-                    raise ValueError(f"Unsupported white-hot image dimensions: {arr.shape}")
-                gray = np.asarray(gray, dtype=np.float32)
-                if tmin is None or tmax is None:
-                    raise ValueError("White hot temperature bounds are required")
-                if tmax <= tmin:
-                    raise ValueError("White hot tmax must be greater than tmin")
-                finite = gray[np.isfinite(gray)]
-                if finite.size == 0:
-                    raise ValueError("White-hot image has no finite pixel values")
-                gmin = float(np.min(finite))
-                gmax = float(np.max(finite))
-                if gmax <= gmin:
-                    gray_norm = np.zeros_like(gray, dtype=np.float32)
-                else:
-                    gray_norm = np.clip((gray - gmin) / (gmax - gmin), 0.0, 1.0)
-                return tmin + gray_norm * (tmax - tmin)
-
-            # raw_tiff mode: use numeric TIFF values as temperatures
-            arr = np.array(im)
-            if arr.ndim == 3:
-                arr = arr[..., 0]
-            return np.asarray(arr, dtype=np.float32)
+        return load_temperature_raster(path, thermal_type, tmin, tmax)
 
     @staticmethod
     def _temp_matrix_to_preview_gray(temp_matrix):
         mat = np.asarray(temp_matrix, dtype=np.float32)
         if mat.size == 0:
             return np.zeros((32, 32), dtype=np.uint8)
-        lo = float(np.nanmin(mat))
-        hi = float(np.nanmax(mat))
+        finite = np.isfinite(mat)
+        if not finite.any():
+            return np.zeros(mat.shape[:2], dtype=np.uint8)
+        lo = float(mat[finite].min())
+        hi = float(mat[finite].max())
         if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
             return np.zeros(mat.shape[:2], dtype=np.uint8)
         norm = np.clip((mat - lo) / (hi - lo), 0.0, 1.0)
-        return np.asarray(norm * 255.0, dtype=np.uint8)
+        return np.asarray(np.where(finite, norm * 255.0, 0), dtype=np.uint8)
 
     def _get_display_safe_path(self, src_path, cache_tag, max_dim=2048):
         """Return a downscaled display-safe image path for huge rasters."""
@@ -2310,7 +2391,7 @@ class DroneIrWindow(QMainWindow):
             scale = float(max_dim) / float(max(h, w))
             new_w = max(1, int(round(w * scale)))
             new_h = max(1, int(round(h * scale)))
-            raw_small = cv2.resize(raw, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            raw_small = resample_temperature(raw, (new_h, new_w), interpolation=cv2.INTER_AREA)
         else:
             raw_small = raw
 
@@ -2357,21 +2438,21 @@ class DroneIrWindow(QMainWindow):
             c = np.asarray(mpl_colors.to_rgb(high_color), dtype=np.float32) * 255.0
             rgb[norm > 1.0] = c.astype(np.uint8)
 
-        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        ok = cv2.imwrite(dest_path, bgr)
-        if ok:
-            self._preview_cache_files.append(dest_path)
-        return bool(ok)
+        rgba = np.dstack((rgb, np.where(finite, 255, 0).astype(np.uint8)))
+        bgra = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA)
+        tt.cv_write_all_path(bgra, dest_path)
+        self._preview_cache_files.append(dest_path)
+        return True
 
     def load_orthomosaic_phase1(self):
-        """Load one RGB ortho + one thermal ortho and create ortho-mode project."""
+        """Load a thermal ortho, with optional RGB, into an ortho-mode project."""
         folder = str(QFileDialog.getExistingDirectory(self, "Select orthomosaic directory"))
         if not folder:
             return
 
         candidates = self._list_ortho_candidates(folder)
-        if len(candidates) < 2:
-            QMessageBox.warning(self, "Invalid folder", "Select a folder with at least two ortho images.")
+        if not candidates:
+            QMessageBox.warning(self, "Invalid folder", "Select a folder containing a thermal orthomosaic.")
             return
 
         import_dialog = dia.OrthoImportDialog(folder, candidates, parent=self)
@@ -2381,8 +2462,8 @@ class DroneIrWindow(QMainWindow):
 
         rgb_path = opts["rgb_path"]
         thermal_path = opts["thermal_path"]
-        cv_rgb = tt.cv_read_all_path(rgb_path)
-        if cv_rgb is None or cv_rgb.size == 0:
+        cv_rgb = tt.cv_read_all_path(rgb_path) if rgb_path else None
+        if rgb_path and (cv_rgb is None or cv_rgb.size == 0):
             QMessageBox.warning(self, "Invalid RGB", "Could not read selected RGB orthomosaic.")
             return
 
@@ -2397,33 +2478,27 @@ class DroneIrWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid thermal ortho", f"Could not parse thermal orthomosaic:\n{e}")
             return
 
-        rgb_h, rgb_w = cv_rgb.shape[:2]
-        valid_mask = np.ones((rgb_h, rgb_w), dtype=np.uint8)
-        if opts["aligned_same_resolution"]:
+        rgb_h, rgb_w = cv_rgb.shape[:2] if cv_rgb is not None else temp_matrix.shape
+        if cv_rgb is not None and opts["aligned_same_resolution"]:
             if temp_matrix.shape[:2] != (rgb_h, rgb_w):
-                temp_matrix = cv2.resize(temp_matrix, (rgb_w, rgb_h), interpolation=cv2.INTER_LINEAR)
-            valid_mask = np.ones((rgb_h, rgb_w), dtype=np.uint8)
-        else:
+                temp_matrix = resample_temperature(temp_matrix, (rgb_h, rgb_w))
+        elif cv_rgb is not None:
             thermal_preview = self._temp_matrix_to_preview_gray(temp_matrix)
             align_dialog = dia.OrthoAlignmentDialog(cv_rgb, thermal_preview, parent=self)
             if not align_dialog.exec():
                 return
             params = align_dialog.get_params()
-            src_th_shape = temp_matrix.shape[:2]
             temp_matrix = dia.OrthoAlignmentDialog.transform_temperature_matrix(
                 temp_matrix,
                 (rgb_h, rgb_w),
                 params,
             )
-            valid_mask = dia.OrthoAlignmentDialog.transform_valid_mask(
-                src_th_shape,
-                (rgb_h, rgb_w),
-                params,
-            )
+        valid_mask = np.isfinite(temp_matrix)
 
         # Explicit ROI masking to remove background zones (e.g., white no-data borders).
         roi_preview = self._temp_matrix_to_preview_gray(temp_matrix)
-        roi_dialog = dia.OrthoRoiDialog(cv_rgb, roi_preview, parent=self)
+        roi_dialog = dia.OrthoRoiDialog(cv_rgb if cv_rgb is not None else roi_preview,
+                                       roi_preview if cv_rgb is not None else None, parent=self)
         if not roi_dialog.exec():
             return
         roi_mask = roi_dialog.get_mask((rgb_h, rgb_w))
@@ -2431,21 +2506,25 @@ class DroneIrWindow(QMainWindow):
             QMessageBox.warning(self, "Invalid ROI", "ROI mask generation failed.")
             return
 
-        valid_mask = ((np.asarray(valid_mask, dtype=np.uint8) > 0) & (np.asarray(roi_mask, dtype=np.uint8) > 0)).astype(np.uint8)
+        valid_mask = (valid_mask & (np.asarray(roi_mask) > 0)).astype(np.uint8)
         temp_matrix = np.asarray(temp_matrix, dtype=np.float32)
         temp_matrix[valid_mask == 0] = np.nan
         if not np.isfinite(temp_matrix).any():
             QMessageBox.warning(self, "Invalid ROI", "ROI removed all thermal pixels. Please import again and draw a larger ROI.")
             return
 
-        # Crop both orthos to ROI bounding box to reduce memory/processing footprint.
-        ys, xs = np.where(valid_mask > 0)
+        # Crop to the user's ROI, not to the valid-data footprint. With no ROI,
+        # retain the full raster and its transparent borders. Row/column scans
+        # avoid two full arrays of pixel coordinates for large orthomosaics.
+        ys = np.flatnonzero(np.any(roi_mask, axis=1))
+        xs = np.flatnonzero(np.any(roi_mask, axis=0))
         if ys.size == 0 or xs.size == 0:
             QMessageBox.warning(self, "Invalid ROI", "ROI removed all thermal pixels. Please import again and draw a larger ROI.")
             return
         y0, y1 = int(np.min(ys)), int(np.max(ys)) + 1
         x0, x1 = int(np.min(xs)), int(np.max(xs)) + 1
-        cv_rgb = np.ascontiguousarray(cv_rgb[y0:y1, x0:x1])
+        if cv_rgb is not None:
+            cv_rgb = np.ascontiguousarray(cv_rgb[y0:y1, x0:x1])
         temp_matrix = np.ascontiguousarray(temp_matrix[y0:y1, x0:x1], dtype=np.float32)
         valid_mask = np.ascontiguousarray(valid_mask[y0:y1, x0:x1], dtype=np.uint8)
         rgb_h, rgb_w = temp_matrix.shape[:2]
@@ -2469,18 +2548,17 @@ class DroneIrWindow(QMainWindow):
                 return
 
         # Persist cropped orthos for lighter downstream I/O.
-        rgb_path_cropped = os.path.join(app_folder, "ortho_rgb_cropped.png")
+        rgb_path_cropped = os.path.join(app_folder, "ortho_rgb_cropped.png") if cv_rgb is not None else ''
         thermal_path_cropped = os.path.join(app_folder, "ortho_thermal_cropped.tif")
         try:
-            if not cv2.imwrite(rgb_path_cropped, cv_rgb):
-                raise OSError('Could not write the orthomosaic RGB work image')
-            thermal_saved = cv2.imwrite(thermal_path_cropped, temp_matrix.astype(np.float32))
-        except (OSError, cv2.error) as exc:
+            if cv_rgb is not None:
+                tt.cv_write_all_path(cv_rgb, rgb_path_cropped)
+            tt.cv_write_all_path(temp_matrix, thermal_path_cropped, extension='tif')
+        except (OSError, ValueError, cv2.error) as exc:
             QMessageBox.warning(self, 'Cannot prepare orthomosaic', str(exc))
             return
         rgb_path = rgb_path_cropped
-        if thermal_saved:
-            thermal_path = thermal_path_cropped
+        thermal_path = thermal_path_cropped
 
         metadata = {
             "Project type": "orthomosaic",
@@ -2516,12 +2594,12 @@ class DroneIrWindow(QMainWindow):
         self.is_ortho_mode = True
         self.ortho_georeferenced = bool(opts["georeferenced"])
         self.ortho_aligned_same_resolution = bool(opts["aligned_same_resolution"])
-        self.has_rgb = True
+        self.has_rgb = bool(rgb_path)
         self.images = [image]
         self.work_image = image
         self.active_image = 0
         self.ir_imgs = [os.path.basename(thermal_path)]
-        self.rgb_imgs = [os.path.basename(rgb_path)]
+        self.rgb_imgs = [os.path.basename(rgb_path)] if rgb_path else []
         self.n_imgs = 1
         self.list_ir_paths = [thermal_path]
         self.list_rgb_paths = [rgb_path]
@@ -2948,7 +3026,10 @@ class DroneIrWindow(QMainWindow):
                                                          self.work_image,
                                                          "correct_rgb_distortion",
                                                          False,
-                                                     ))
+                                                     ),
+                                                     annotations_available=any(
+                                                         getattr(a, 'visible', True)
+                                                         for a in self._current_annotations()))
                 if not dialog.exec():
                     return None
 
@@ -2969,6 +3050,7 @@ class DroneIrWindow(QMainWindow):
                 if dialog.checkBox_exp_side.isChecked():
                     list_rgb_export.append('SIDE_BY_SIDE')
                 include_legend = dialog.checkBox_legend.isChecked()
+                include_annotations = dialog.checkBox_annotations.isChecked()
                 remove_exif = dialog.checkBox.isChecked() if hasattr(dialog, "checkBox") else False
                 undistort_rgb = bool(list_rgb_export) and dialog.checkBox_undis_rgb.isChecked()
 
@@ -3001,6 +3083,17 @@ class DroneIrWindow(QMainWindow):
                 os.makedirs(out_folder, exist_ok=True)
                 individual_settings = dialog.comboBox_export_mode.currentIndex() == 1
 
+                annotation_overlay = None
+                if include_annotations:
+                    if getattr(self.work_image, '_measurement_data_dirty', False):
+                        self.refresh_measurements_from_raw_data()
+                    ensure_annotation_items(self.work_image, self.temp_unit)
+                    raw_h, raw_w = self.work_image.raw_data_undis.shape[:2]
+                    annotation_overlay = render_annotation_overlay(
+                        self._current_annotations(), (raw_w, raw_h),
+                        (int(raw_w * zoom), int(raw_h * zoom)),
+                        temperature_markers_hidden=self.viewer.temperature_markers_hidden)
+
                 worker_1 = tt.RunnerDJI(5, 100, out_folder, [self.work_image], self.work_image, self.checkBox_edges.isChecked(),
                                         self.edge_params, individual_settings=individual_settings,
                                         undis=undis, zoom=zoom, naming_type=naming_type,
@@ -3009,13 +3102,14 @@ class DroneIrWindow(QMainWindow):
                                          include_legend=include_legend, remove_exif=remove_exif,
                                          undistort_rgb=undistort_rgb,
                                          legend_type=self._current_legend_type(),
-                                         temp_unit=self.temp_unit)
+                                         temp_unit=self.temp_unit,
+                                         annotation_overlay=annotation_overlay)
                 worker_1.signals.progressed.connect(lambda value: self.update_progress(value))
                 worker_1.signals.messaged.connect(lambda string: self.update_progress(text=string))
                 worker_1.signals.failed.connect(self._export_failed)
 
-                self.__pool.start(worker_1)
                 worker_1.signals.finished.connect(self.process_all_phase2)
+                self.__pool.start(worker_1)
                 return out_folder
 
             # Programmatic call: keep legacy one-shot "current view" save.
@@ -3656,7 +3750,8 @@ class DroneIrWindow(QMainWindow):
 
     @analysis_tool_status('Minima/maxima detection')
     def find_maxima(self):
-        dialog = dia.HotSpotDialog(self._ensure_current_preview_file(), self.work_image.raw_data_undis)
+        dialog = dia.HotSpotDialog(self._ensure_current_preview_file(), self.work_image.raw_data_undis,
+                                  parent=self, temp_unit=self.temp_unit)
         dialog.spot_exported.connect(self.receive_spot_measurements)
         dialog.exec()
 
@@ -4169,6 +4264,7 @@ class DroneIrWindow(QMainWindow):
             runner.invalidate()
         for runner in getattr(self, '_area_jobs', set()):
             runner.invalidate()
+        self.measurement_inspector.clear()
         self._dual_rgb_request_id += 1
         self._dual_rgb_pending = None
         for cache in {getattr(image, 'processing_cache', None) for image in self.images}:
@@ -4182,16 +4278,13 @@ class DroneIrWindow(QMainWindow):
         """
         Focus the Temperature dock (radiometric controls are merged there).
         """
-        if hasattr(self, "dockWidget") and self.dockWidget is not None:
-            self.dockWidget.show()
-            self.dockWidget.raise_()
+        self.show_processing_tab('Temperature')
 
     def show_edge_dock(self):
         """
         Show the edge mix dock widget if it's hidden or closed.
         """
-        if not self.dockWidget_edge.isVisible():
-            self.dockWidget_edge.show()
+        self.show_processing_tab('Edge mix')
 
     def on_tab_change(self, index):
         """Handle tab widget changes.

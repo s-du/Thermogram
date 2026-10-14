@@ -705,7 +705,14 @@ class DualViewer(QWidget):
         super().resizeEvent(event)
         self._update_legend_pixmap()
         if abs(self.zoom_scale - 1.0) < 1e-9:
-            QTimer.singleShot(0, self._fit_views)
+            QTimer.singleShot(0, self._fit_if_unzoomed)
+
+    def _fit_if_unzoomed(self):
+        # A layout/legend change may queue a fit before project restoration or
+        # a wheel event installs a zoomed camera. Never let that stale callback
+        # reset the restored focus while leaving zoom_scale at its new value.
+        if abs(self.zoom_scale - 1.0) < 1e-9:
+            self._fit_views()
 
     def _update_legend_pixmap(self):
         if self._legend_source_pixmap.isNull():
@@ -741,12 +748,12 @@ class DualViewer(QWidget):
         self._update_legend_pixmap()
         self.legendLabel.setVisible(bool(visible))
         if abs(self.zoom_scale - 1.0) < 1e-9:
-            QTimer.singleShot(0, self._fit_views)
+            QTimer.singleShot(0, self._fit_if_unzoomed)
 
     def set_legend_visible(self, visible):
         self.legendLabel.setVisible(bool(visible) and not self._legend_source_pixmap.isNull())
         if abs(self.zoom_scale - 1.0) < 1e-9:
-            QTimer.singleShot(0, self._fit_views)
+            QTimer.singleShot(0, self._fit_if_unzoomed)
 
     def clear_legend(self):
         self._legend_source_pixmap = QPixmap()
@@ -754,7 +761,7 @@ class DualViewer(QWidget):
             label.clear()
             label.hide()
         if abs(self.zoom_scale - 1.0) < 1e-9:
-            QTimer.singleShot(0, self._fit_views)
+            QTimer.singleShot(0, self._fit_if_unzoomed)
 
     def refresh(self):
         # Create the QGraphicsScenes for each view
@@ -1203,6 +1210,7 @@ class PhotoViewer(QGraphicsView):
         self._annotations = []
         self._item_annotations = {}
         self.selected_annotation = None
+        self.selected_annotations = []
         self.selection_items = []
         self.temperature_markers_hidden = False
         self._selection_press = None
@@ -1547,17 +1555,26 @@ class PhotoViewer(QGraphicsView):
             for item in temperatures:
                 if item is not None:
                     item.setVisible(visible and not self.temperature_markers_hidden)
-        self.set_selected_annotation(self.selected_annotation)
+        self.set_selected_annotations(self.selected_annotations, self.selected_annotation)
         self.request_annotation_layout()
 
     def set_selected_annotation(self, annotation):
+        self.set_selected_annotations([] if annotation is None else [annotation], annotation)
+
+    def set_selected_annotations(self, annotations, primary=None):
         for item in self.selection_items:
             if item.scene() is self._scene:
                 self._scene.removeItem(item)
         self.selection_items = []
-        self.selected_annotation = annotation if any(a is annotation for a in self._annotations) else None
-        if self.selected_annotation is None or not getattr(annotation, 'visible', True):
-            return
+        registered = {id(annotation) for annotation in self._annotations}
+        self.selected_annotations = list({id(a): a for a in annotations if id(a) in registered}.values())
+        self.selected_annotation = (primary if any(a is primary for a in self.selected_annotations) else
+                                    next(iter(self.selected_annotations), None))
+        for annotation in self.selected_annotations:
+            if getattr(annotation, 'visible', True):
+                self._add_selection_halo(annotation)
+
+    def _add_selection_halo(self, annotation):
         geometry, _ = measurement_items(annotation)
         main = geometry[0]
         # A separate halo never alters stored measurement colors or exported geometry.

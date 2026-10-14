@@ -9,8 +9,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 
-from PyQt6.QtCore import QPoint, QRectF, Qt, QSignalBlocker
-from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
+from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QSignalBlocker
+from PyQt6.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QWheelEvent
+from PyQt6.QtTest import QSignalSpy
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -27,7 +28,7 @@ for function_name in ("info", "error", "debug", "warning"):
     setattr(logger_stub, function_name, lambda *_args, **_kwargs: None)
 sys.modules.setdefault("utils.logger", logger_stub)
 
-from gui.dialogs import DialogBatchExport, MeasLineDialog, PointToPointAlignmentDialog
+from gui.dialogs import DialogBatchExport, HotSpotDialog, MeasLineDialog, PointToPointAlignmentDialog
 from utils.config import config
 from gui.widgets import (
     DualViewer,
@@ -215,6 +216,117 @@ class UiConsistencyTests(unittest.TestCase):
 
         self.assertGreaterEqual(legend_bounds.y0, axes_bounds.y1 - 1.0)
         dialog.close()
+
+    def test_line_dialog_opens_with_readable_plot_and_screen_bounded_size(self):
+        dialog = MeasLineDialog(15 + np.sin(np.arange(240) / 12) * 3)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.app.processEvents()
+        dialog.canvas.draw()
+        available = dialog.screen().availableGeometry()
+        self.assertLessEqual(dialog.width(), available.width())
+        self.assertLessEqual(dialog.height(), available.height())
+        self.assertGreater(dialog.canvas.width(), dialog.width() * .55)
+        axes = dialog.axes.get_window_extent(dialog.canvas.get_renderer())
+        self.assertGreater(axes.width, 280)
+        self.assertGreater(axes.height, 280)
+        legend = dialog.legend.get_window_extent(dialog.canvas.get_renderer())
+        self.assertGreaterEqual(legend.x0, -1)
+        self.assertLessEqual(legend.x1, dialog.canvas.width() + 1)
+
+    def test_line_legend_reflows_when_the_plot_is_resized(self):
+        dialog = MeasLineDialog(15 + np.sin(np.arange(240) / 12) * 3)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        self.app.processEvents()
+        dialog.resize(1100, 700)
+        self.app.processEvents()
+        dialog.canvas.draw()
+        wide_columns = dialog._legend_columns
+        dialog.resize(650, 550)
+        self.app.processEvents()
+        dialog.canvas.draw()
+        self.assertLess(dialog._legend_columns, wide_columns)
+        renderer = dialog.canvas.get_renderer()
+        axes, legend = dialog.axes.get_window_extent(renderer), dialog.legend.get_window_extent(renderer)
+        self.assertGreaterEqual(legend.y0, axes.y1 - 1)
+        self.assertLessEqual(legend.x1, dialog.canvas.width() + 1)
+
+    def _hotspot_dialog(self, width=640, height=480, preview_scale=1, temp_unit='C'):
+        raw = np.arange(width * height, dtype=np.float32).reshape(height, width) / 1000
+        image = QImage(int(width * preview_scale), int(height * preview_scale), QImage.Format.Format_RGB888)
+        image.fill(Qt.GlobalColor.gray)
+        with patch.object(HotSpotDialog, 'detect_hotspots'):
+            dialog = HotSpotDialog(image, raw, temp_unit=temp_unit)
+        self.addCleanup(dialog.close)
+        for x, y in ((0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1),
+                     (width // 2, 0), (width // 2, height - 1)):
+            dialog.add_spot(y, x, Qt.GlobalColor.red)
+        dialog.show()
+        self.app.processEvents()
+        dialog.graphics_view.fit_scene()
+        return dialog
+
+    def _assert_hotspot_labels_within_visible_image(self, dialog):
+        view = dialog.graphics_view
+        view.layout_annotations()
+        transform = view.viewportTransform()
+        bounds = transform.mapRect(dialog.scene.sceneRect()).intersected(
+            QRectF(view.viewport().rect()).adjusted(3, 3, -3, -3))
+        checked = 0
+        for spot in dialog.spot_measurements:
+            if bounds.adjusted(-4, -4, 4, 4).contains(transform.map(spot.qpoint)) and spot.text_item.isVisible():
+                rect = spot.text_item.deviceTransform(transform).mapRect(spot.text_item.boundingRect())
+                self.assertTrue(bounds.adjusted(-.1, -.1, .1, .1).contains(rect), f'{rect} outside {bounds}')
+                checked += 1
+        return checked
+
+    def test_hotspot_edge_tags_fit_on_open_without_moving_measurement_points(self):
+        dialog = self._hotspot_dialog()
+        anchors = [QPointF(spot.qpoint) for spot in dialog.spot_measurements]
+        self.assertEqual(self._assert_hotspot_labels_within_visible_image(dialog), len(anchors))
+        self.assertEqual([spot.qpoint for spot in dialog.spot_measurements], anchors)
+
+    def test_hotspot_labels_stay_bounded_after_zoom_pan_and_resize(self):
+        dialog = self._hotspot_dialog()
+        view = dialog.graphics_view
+        point = view.viewport().rect().center()
+        wheel = QWheelEvent(QPointF(point), QPointF(view.viewport().mapToGlobal(point)), QPoint(), QPoint(0, 240),
+                            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        view.wheelEvent(wheel)
+        view.centerOn(0, 0)
+        self.app.processEvents()
+        self.assertGreater(self._assert_hotspot_labels_within_visible_image(dialog), 0)
+        dialog.resize(760, 600)
+        self.app.processEvents()
+        self.assertGreater(self._assert_hotspot_labels_within_visible_image(dialog), 0)
+        view.horizontalScrollBar().setValue(view.horizontalScrollBar().maximum())
+        view.verticalScrollBar().setValue(view.verticalScrollBar().maximum())
+        self.app.processEvents()
+        self.assertGreater(self._assert_hotspot_labels_within_visible_image(dialog), 0)
+
+    def test_hotspot_preview_scale_export_and_fahrenheit_temperature_are_consistent(self):
+        dialog = self._hotspot_dialog(preview_scale=.5, temp_unit='F')
+        spot = dialog.spot_measurements[-1]
+        self.assertEqual(spot.qpoint, QPointF(320 * .5, 479 * .5))
+        self.assertIn(f'{float(spot.temp) * 1.8 + 32:.2f}°F', spot.text_item.toPlainText())
+        self._assert_hotspot_labels_within_visible_image(dialog)
+        expected = [QPointF(spot.qpoint) for spot in dialog.spot_measurements]
+        exported = QSignalSpy(dialog.spot_exported)
+        dialog.export_all_measurements()
+        self.assertEqual(exported[0][0], expected)
+
+    def test_hotspot_labels_can_be_restored_after_hidden_detection_refresh(self):
+        dialog = self._hotspot_dialog(width=100, height=80)
+        dialog.show_labels_checkbox.setChecked(False)
+        dialog.clear_spot_measurements()
+        dialog.add_spot(79, 99, Qt.GlobalColor.red)
+        self.assertFalse(dialog.spot_measurements[0].text_item.isVisible())
+        self.assertIs(dialog.spot_measurements[0].text_item.scene(), dialog.scene)
+        dialog.show_labels_checkbox.setChecked(True)
+        self.app.processEvents()
+        self.assertTrue(dialog.spot_measurements[0].text_item.isVisible())
+        self.assertEqual(self._assert_hotspot_labels_within_visible_image(dialog), 1)
 
     def test_palette_combobox_items_have_gradient_previews(self):
         combo = QComboBox()

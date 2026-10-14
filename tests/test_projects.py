@@ -357,6 +357,34 @@ class ProjectUiTests(QtTests):
         self.assertEqual(w.comboBox_dual_rgb_resolution.currentIndex(), 3)
         self.assertTrue(Path(w.work_image.custom_images[0]).is_file())
 
+    def test_processing_tab_and_multiple_measurement_selection_restore(self):
+        self.populate()
+        w = self.window
+        selected = [w.work_image.meas_point_list[0], w.work_image.meas_polygon_list[0]]
+        w.show_processing_tab('Diagnostics')
+        w.select_annotations(selected, selected[1])
+        self.assertTrue(w.project.save(str(self.path)))
+        w.full_reset()
+        self.assertTrue(w.project.load(str(self.path)), str(self.warnings.call_args_list))
+        self.wait_ready()
+        self.assertEqual(w.processing_tabs.currentIndex(), 3)
+        self.assertEqual(len(w._selected_measurements()), 2)
+        self.assertIs(w.viewer.selected_annotation, w.work_image.meas_polygon_list[0])
+        self.assertTrue(w.processing_tabs.widget(3).isAncestorOf(w.plainTextEdit_remarks))
+        self.assertEqual(w.plainTextEdit_remarks.toPlainText(), w.work_image.remarks)
+
+    def test_legacy_single_measurement_selection_still_restores(self):
+        self.populate()
+        w = self.window
+        session = w.project.capture_session()
+        for field in ('selected_annotations', 'processing_tab', 'measurement_splitter'):
+            session.pop(field, None)
+        session['selected_annotation'] = ['Polygon', 0]
+        store.write_project(self.path, store.snapshot_images(w.images, self.path, session))
+        self.assertTrue(w.project.load(str(self.path)), str(self.warnings.call_args_list))
+        self.wait_ready()
+        self.assertIs(w.viewer.selected_annotation, w.work_image.meas_polygon_list[0])
+
     def test_dual_view_restores_zoom_and_matching_focus_in_both_pictures(self):
         self.populate()
         w = self.window

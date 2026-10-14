@@ -730,7 +730,7 @@ class RunnerDJI(QtCore.QRunnable):
     def __init__(self, start, stop, out_folder, img_objects, ref_im, edges, edges_params, individual_settings=False,
                  undis=False, zoom=1, naming_type='rename', file_format='PNG', list_of_ir_export=['IR'],
                  list_of_rgb_export=[], include_legend=False, remove_exif=False, undistort_rgb=False,
-                 legend_type='compact', temp_unit='C'):
+                 legend_type='compact', temp_unit='C', annotation_overlay=None):
         super().__init__()
 
         self.img_objects = img_objects
@@ -754,6 +754,9 @@ class RunnerDJI(QtCore.QRunnable):
         self.undistort_rgb = bool(undistort_rgb)
         self.legend_type = legend_type
         self.temp_unit = temp_unit
+        if annotation_overlay is not None and (len(img_objects) != 1 or not undis):
+            raise ValueError('An annotation snapshot requires a single undistorted thermal export')
+        self.annotation_overlay = annotation_overlay.copy() if annotation_overlay is not None else None
 
         self.individual_settings = individual_settings
 
@@ -873,7 +876,8 @@ class RunnerDJI(QtCore.QRunnable):
                              custom_params=custom_params,
                              undis=self.undis,
                              zoom=self.zoom,
-                             change_shown=False)
+                             change_shown=False,
+                             annotation_overlay=self.annotation_overlay)
             if self.individual_settings:
                 custom_params.setdefault('tmin', img.tmin_shown)
                 custom_params.setdefault('tmax', img.tmax_shown)
@@ -1559,7 +1563,8 @@ def _compute_delta_path(img_path, thermal_param, raw_out):
 
 
 def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_param=None, undis=True,
-                     custom_params=None, custom_data=None, export_tif=False, zoom=1, change_shown=True):
+                     custom_params=None, custom_data=None, export_tif=False, zoom=1, change_shown=True,
+                     annotation_overlay=None):
     if custom_params is None:
         custom_params = {}
     if custom_data is not None:
@@ -1713,7 +1718,8 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
 
 
     # check if edges need to be added (parameter 'edge' is a boolean)
-    if edges and (getattr(img_object, 'rgb_path_original', '') or getattr(img_object, 'is_ortho', False)):
+    if edges and (getattr(img_object, 'rgb_path_original', '') or
+                  getattr(img_object, 'is_ortho', False) and getattr(img_object, 'rgb_path', '')):
         ed_met, ed_col, ed_bil, ed_blur, ed_bl_sz, ed_op = edge_params
         drone_model = img_object.drone_model
         cv_match_rgb_img = full_rgb_crop(img_object)
@@ -1724,10 +1730,29 @@ def process_raw_data(img_object, dest_path, edges=False, edge_params=[], radio_p
                                          bilateral=ed_bil, blur=ed_blur, blur_size=ed_bl_sz, opacity=ed_op,
                                          reference_size=(im.shape[1], im.shape[0]))
 
+    if getattr(img_object, 'is_ortho', False) and not np.isfinite(im).all():
+        alpha = Image.fromarray(np.where(np.isfinite(im), 255, 0).astype(np.uint8))
+        if alpha.size != img_thermal.size:
+            alpha = alpha.resize(img_thermal.size, Image.Resampling.NEAREST)
+        img_thermal = img_thermal.convert('RGBA')
+        img_thermal.putalpha(alpha)
+
+    if annotation_overlay is not None:
+        if not undis or annotation_overlay.size != img_thermal.size:
+            raise ValueError('Annotation snapshot does not match the undistorted export dimensions')
+        preserve_alpha = img_thermal.mode == 'RGBA'
+        img_thermal = Image.alpha_composite(img_thermal.convert('RGBA'), annotation_overlay)
+        if not preserve_alpha:
+            img_thermal = img_thermal.convert('RGB')
+
     if dest_path is not None:
         options = {'exif': exif} if exif else {}
         if str(dest_path).lower().endswith(('.jpg', '.jpeg')):
-            img_thermal.save(dest_path, quality=99, **options)
+            jpeg_image = img_thermal
+            if img_thermal.mode == 'RGBA':
+                jpeg_image = Image.new('RGB', img_thermal.size, 'white')
+                jpeg_image.paste(img_thermal, mask=img_thermal.getchannel('A'))
+            jpeg_image.save(dest_path, quality=99, **options)
         else:
             img_thermal.save(dest_path, compress_level=1, **options)
     return img_thermal
