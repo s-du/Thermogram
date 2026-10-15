@@ -50,6 +50,7 @@ from gui import dialogs as dia
 from gui.import_dialog import FolderImportDialog, ImportBuildWorker, ImportSourceDialog
 from gui.analytics_dialog import AnalyticsDialog
 from gui.measurement_inspector import MeasurementInspector
+from gui.view_export import compose_view, ViewExportWorker
 
 from tools import thermal_tools as tt
 from tools.orthomosaic import load_temperature_raster, resample_temperature
@@ -58,6 +59,7 @@ from utils.config import config, thermal_config
 from utils.logger import info, error, debug, warning
 from utils.exceptions import ThermogramError, FileOperationError
 from utils.ui import annotation_export_layout, apply_application_font
+from utils.temperature_legend import horizontal_legend_width
 from utils.toolbar import configure_main_toolbar
 from utils.picture_navigation import PictureNavigationWidget
 from utils.annotations import measurement_items, render_annotation_overlay
@@ -591,7 +593,7 @@ class DroneIrWindow(QMainWindow):
         self.actionLoad_orthomosaic = QAction("Load Ortho Folder", self)
         self.actionLoad_orthomosaic.setToolTip("Load a thermal orthomosaic, optionally paired with RGB")
         if hasattr(self, "menuFile") and self.menuFile is not None:
-            self.menuFile.insertAction(self.actionSave_Image, self.actionLoad_orthomosaic)
+            self.menuFile.insertAction(self.actionSave_current_view, self.actionLoad_orthomosaic)
         if hasattr(self, "toolBar") and self.toolBar is not None:
             self.toolBar.insertAction(self.actionReset_all, self.actionLoad_orthomosaic)
 
@@ -985,6 +987,7 @@ class DroneIrWindow(QMainWindow):
             self.actionCreate_edge_mix.triggered.connect(self.create_edge_mix)
 
             # Export action
+            self.actionSave_current_view.triggered.connect(self.save_current_view)
             self.actionSave_Image.triggered.connect(self.save_image)
             self.actionProcess_all.triggered.connect(self.batch_export)
             self.actionCreate_anim.triggered.connect(self.export_anim)
@@ -2770,6 +2773,7 @@ class DroneIrWindow(QMainWindow):
         has_session = bool(self.images or self.work_image is not None or has_picture or
                            getattr(project, 'tracked', False))
         self.actionSave_Image.setEnabled(has_picture and not busy)
+        self.actionSave_current_view.setEnabled(has_picture and not busy)
         self.actionReset_all.setEnabled(has_session and not busy)
 
     def load_folder_phase2(self, skip_update_list=False):
@@ -2860,35 +2864,16 @@ class DroneIrWindow(QMainWindow):
 
     def show_flight_map(self):
         if not self.images:
-            QMessageBox.warning(self, "No Images", "Load images before opening the flight map.")
-            return
-
-        points = []
-        missing = 0
-        for idx, im in enumerate(self.images):
-            latlon = getattr(im, "gps_latlon", None)
-            if not latlon:
-                missing += 1
-                continue
-            lat, lon = latlon
-            points.append({
-                "idx": idx,
-                "lat": float(lat),
-                "lon": float(lon),
-                "name": os.path.basename(str(getattr(im, "path", idx)))
-            })
-
-        if missing == len(self.images):
-            QMessageBox.warning(self, "No GPS data", "No GPS coordinates were found in the loaded images.")
+            QMessageBox.warning(self, "No Images", "Load images before opening flight data.")
             return
 
         try:
             from gui.dialogs import MapDialog
         except Exception as e:
-            QMessageBox.critical(self, "Map dialog error", f"Could not load MapDialog: {str(e)}")
+            QMessageBox.critical(self, "Flight data error", f"Could not load Flight data: {str(e)}")
             return
 
-        dlg = MapDialog(self, points=points)
+        dlg = MapDialog(self, images=self.images, initial_index=self.active_image)
         dlg.exec()
 
     def toggle_thermal_actions(self, enable=True):
@@ -2972,6 +2957,95 @@ class DroneIrWindow(QMainWindow):
         except Exception as e:
             error(f"Failed to update image list: {str(e)}")
             raise ThermogramError(f"Failed to update image list: {str(e)}") from e
+
+    def save_current_view(self, checked=False):
+        """One filename dialog; snapshot thermal pixels and encode asynchronously."""
+        if not self.actionSave_current_view.isEnabled():
+            return None
+        source = getattr(self.work_image, 'path', '')
+        folder = getattr(self, '_view_export_directory', '') or getattr(self, 'main_folder', '')
+        default = str(Path(folder) / (f'{Path(source).stem}_view.png' if source else 'current_view.png'))
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self, 'Save current view', default, 'PNG image (*.png);;JPEG image (*.jpg *.jpeg)')
+        if not path:
+            return None
+        if not Path(path).suffix:
+            path += '.jpg' if selected_filter.startswith('JPEG') else '.png'
+            if Path(path).exists() and QMessageBox.question(self, 'Replace image?',
+                    f'{Path(path).name} already exists. Replace it?',
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return None
+        try:
+            if Path(path).suffix.casefold() not in ('.png', '.jpg', '.jpeg'):
+                raise ValueError('Choose a PNG or JPEG filename')
+            thermal = self._current_thermal_export_image()
+            overlay = None
+            if self.work_image is not None:
+                if getattr(self.work_image, '_measurement_data_dirty', False):
+                    self.refresh_measurements_from_raw_data()
+                ensure_annotation_items(self.work_image, self.temp_unit)
+                raw = self.work_image.raw_data_undis
+                native_size = ((raw.shape[1], raw.shape[0]) if raw is not None else
+                               getattr(self.work_image, 'dim_undis_ir', None) or (thermal.width(), thermal.height()))
+                overlay = render_annotation_overlay(self._current_annotations(), native_size,
+                    (thermal.width(), thermal.height()),
+                    temperature_markers_hidden=self.viewer.temperature_markers_hidden)
+            legend = self._current_thermal_export_legend(thermal)
+            snapshot = compose_view(thermal, overlay, legend)
+            worker = ViewExportWorker(snapshot, path)
+            if not hasattr(self, '_view_export_jobs'):
+                self._view_export_jobs = set()
+            self._view_export_jobs.add(worker)
+            worker.signals.finished.connect(lambda saved, message: self._view_export_finished(worker, saved, message))
+            self._view_export_directory = str(Path(path).parent)
+            self.statusbar.showMessage('Saving current view…')
+            self.__pool.start(worker)
+            return path
+        except Exception as exc:
+            QMessageBox.warning(self, 'Cannot save current view', str(exc))
+            return None
+
+    def _current_thermal_export_image(self):
+        if self.work_image is not None and self._preview_buffer is not None:
+            return wid.DualViewer._load_display_image(self._preview_buffer, max_dim=None)
+        # The single viewer may show RGB or a custom composition. Never
+        # mistake those pixels for the thermal image in a quick thermal export.
+        if self.work_image is None or self.comboBox_view.currentIndex() == 0:
+            if self.viewer.has_photo():
+                return self.viewer._photo.pixmap().toImage().copy()
+        for item in self.dual_viewer.scene2.items():
+            if isinstance(item, QGraphicsPixmapItem) and not item.pixmap().isNull():
+                return item.pixmap().toImage().copy()
+        raise ValueError('The thermal preview is not ready. Open the thermal image and try again.')
+
+    def _current_thermal_export_legend(self, thermal, *, include_hidden=False):
+        if not include_hidden and not self.checkBox_legend.isChecked():
+            return None
+        if self.work_image is None:
+            label = self.viewer.legendLabel
+            pixmap = label.pixmap() if label is not None else None
+            if pixmap is not None and not pixmap.isNull():
+                return pixmap.toImage().copy()
+            return None
+        # Re-render at the actual export size in every view. Enlarging the
+        # QLabel's small bitmap produces blurred text even in lossless PNGs.
+        image = self.work_image
+        params = dict(tmin=image.tmin_shown, tmax=image.tmax_shown, colormap=image.colormap,
+                      n_colors=image.n_colors, col_high=image.user_lim_col_high, col_low=image.user_lim_col_low)
+        pixels = tt.build_export_legend_image(params, self._current_legend_type(), image.raw_data_undis,
+            self.temp_unit, target_height=max(180, round(thermal.height() * .72)),
+            target_width=horizontal_legend_width(thermal.width()))
+        return wid.DualViewer._load_display_image(pixels, max_dim=None)
+
+    def _view_export_finished(self, worker, path, message):
+        self._view_export_jobs.discard(worker)
+        worker.signals.finished.disconnect()
+        worker.image = QImage()  # Release the frozen raster promptly after encoding.
+        if message:
+            self.statusbar.showMessage('Could not save current view', 5000)
+            QMessageBox.warning(self, 'Cannot save current view', message)
+        else:
+            self.statusbar.showMessage(f'Saved current view: {path}', 6000)
 
     def save_image(self, folder='', filename='current_view.jpg', include_measurements=None, include_legend=None, save_format=None):
         """Save current view (programmatic) or launch single-image export dialog."""
@@ -3137,15 +3211,18 @@ class DroneIrWindow(QMainWindow):
             legend_below = False
 
             if include_legend and legend_label and legend_label.pixmap() is not None:
-                original_pixmap = legend_label.pixmap()
+                if self.work_image is not None and self._current_legend_type() == 'compact':
+                    original_pixmap = QPixmap.fromImage(self._current_thermal_export_legend(
+                        QSize(content_width, content_height), include_hidden=True))
+                else:
+                    original_pixmap = QPixmap(legend_label.pixmap())
+                # Export geometry is native image pixels, not desktop DPI.
+                original_pixmap.setDevicePixelRatio(1.0)
                 legend_below = original_pixmap.width() >= original_pixmap.height() * 2
                 if legend_below:
                     # The compact legend is horizontal: keep it below the
                     # image and scale relative to image width.
-                    target_width = max(
-                        1,
-                        min(content_width, int(content_width * 0.55)),
-                    )
+                    target_width = horizontal_legend_width(content_width)
                     scaled_pixmap = original_pixmap.scaledToWidth(
                         target_width,
                         Qt.TransformationMode.SmoothTransformation,
@@ -4349,7 +4426,6 @@ class DroneIrWindow(QMainWindow):
         add_icon(res.find('img/svg_icons/delete_segmentation.svg'), self.pushButton_delete_segmentations)
         add_icon(res.find('img/svg_icons/delete_polyline.svg'), self.pushButton_delete_polylines)
         add_icon(res.find('img/svg_icons/delete_polygon.svg'), self.pushButton_delete_polygons)
-        add_icon(res.find('img/svg_icons/anim.svg'), self.actionCreate_anim)
 
         add_icon(res.find('img/svg_icons/reset_range.svg'), self.pushButton_reset_range)
         add_icon(res.find('img/svg_icons/picker.svg'), self.pushButton_estimate)

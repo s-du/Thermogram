@@ -57,12 +57,24 @@ TOOL_SPECS = {
                           'Detect local minimum and maximum temperatures.'),
     'actionDetect_object': ('robot.svg', 'measurements', 'Detect object',
                             'Open object detection for the current image.'),
+    'actionFlight_map': ('flight_data.svg', 'navigation', 'Flight data',
+                         'Show the loaded photos and their capture locations on a map.'),
+    'actionSave_current_view': ('camera.svg', 'files', 'Save current view',
+                                'Quick PNG/JPEG export of the thermal image with visible measurements and the current legend.'),
     'actionSave_Image': ('save_image.svg', 'files', 'Save image',
                          'Export the current image with the selected annotation and legend options.'),
-    'actionProcess_all': ('layers.svg', 'files', 'Batch export',
+    'actionProcess_all': ('batch_export.svg', 'files', 'Batch export',
                           'Choose photos and export options for a batch of images.'),
     'actionCreate_Report': ('report.svg', 'files', 'Create report',
                             'Create a report containing images and measurements.'),
+}
+
+
+MENU_SPECS = {
+    'actionOptions': ('settings.svg', 'navigation', 'Options',
+                       'Configure application and processing preferences.'),
+    'actionCreate_anim': ('anim.svg', 'files', 'Create animation',
+                          'Export an animation from the loaded images.'),
 }
 
 
@@ -71,7 +83,8 @@ TOOL_SECTIONS = (
     ('Segmentation', ('actionRectangle_meas', 'actionSpot_meas', 'actionLine_meas', 'actionPolyline_meas',
                       'actionPolygon_meas', 'actionSmart_segmentation', 'actionAnalytics', 'actionDetect_object')),
     ('Advanced', ('actionCompose', 'actionCreate_edge_mix', 'action3D_temperature', 'actionFind_maxima')),
-    ('Export results', ('actionSave_Image', 'actionProcess_all', 'actionCreate_Report')),
+    ('Data', ('actionFlight_map',)),
+    ('Export results', ('actionSave_current_view', 'actionSave_Image', 'actionProcess_all', 'actionCreate_Report')),
 )
 
 
@@ -327,6 +340,14 @@ class _ToolbarHeaders(QObject):
             label.raise_()
 
 
+def set_category_icon(action, svg, category):
+    """Share scalable, theme-aware presentation between menu and toolbar icons."""
+    path = res.find('img/svg_icons/' + svg)
+    action.setIcon(QIcon(CategorySvgEngine(path, category)))
+    action.setProperty('toolCategory', category)
+    action.setProperty('toolIconSource', path)
+
+
 def configure_main_toolbar(toolbar, window):
     """Keep action text/shortcuts/menu entries intact; hide only toolbar labels."""
     toolbar.setWindowTitle('Tools')
@@ -341,14 +362,11 @@ def configure_main_toolbar(toolbar, window):
         toolbar.insertAction(after_analytics, detection)
     if not hasattr(toolbar, '_category_theme'):
         toolbar._category_theme = _ToolbarTheme(toolbar)
-    for attribute, (svg, category, title, description) in TOOL_SPECS.items():
+    for attribute, (svg, category, title, description) in {**TOOL_SPECS, **MENU_SPECS}.items():
         action = getattr(window, attribute, None)
         if action is None:
             continue
-        path = res.find('img/svg_icons/' + svg)
-        action.setIcon(QIcon(CategorySvgEngine(path, category)))
-        action.setProperty('toolCategory', category)
-        action.setProperty('toolIconSource', path)
+        set_category_icon(action, svg, category)
         shortcut = action.shortcut().toString()
         suffix = f' ({escape(shortcut)})' if shortcut else ''
         action.setToolTip(f'<qt><b>{escape(title)}{suffix}</b><br>{escape(description)}</qt>')

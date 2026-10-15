@@ -22,6 +22,8 @@ from PyQt6.QtWidgets import (
 )
 
 from utils.ui import ImageGraphicsView, configure_annotation_item
+from utils.comparison_view import LegendImagePane
+from utils.temperature_legend import horizontal_legend_width, render_compact_legend
 
 logger_stub = types.ModuleType("utils.logger")
 for function_name in ("info", "error", "debug", "warning"):
@@ -531,6 +533,80 @@ class UiConsistencyTests(unittest.TestCase):
             viewer.view1.geometry().left(),
         )
         viewer.close()
+
+    def test_compact_legend_density_does_not_enlarge_widget_geometry(self):
+        image = SimpleNamespace(tmin_shown=7.4, tmax_shown=57., n_colors=256,
+                                colormap='inferno', user_lim_col_low='c', user_lim_col_high='r')
+        for ratio in (1., 1.25, 2., 2.5, 3.):
+            with self.subTest(ratio=ratio):
+                legend = build_compact_temperature_legend_pixmap(image, device_pixel_ratio=ratio)
+                self.assertEqual(legend.devicePixelRatioF(), max(2., ratio))
+                self.assertAlmostEqual(legend.deviceIndependentSize().width(), 370.)
+                self.assertGreaterEqual(legend.width(), 740)
+                viewer = DualViewer()
+                viewer.resize(1000, 600)
+                viewer.set_legend_pixmap(legend)
+                self.assertEqual(viewer.legendLabel.width(), 370)
+                self.assertAlmostEqual(viewer.legendLabel.pixmap().deviceIndependentSize().width(), 370.)
+                # A small dock may shrink the legend, but must retain its DPI.
+                viewer.resize(300, 600)
+                viewer._update_legend_pixmap()
+                self.assertLessEqual(viewer.legendLabel.width(), 276)
+                self.assertEqual(viewer.legendLabel.pixmap().devicePixelRatioF(), max(2., ratio))
+                viewer.close()
+
+        viewer = PhotoViewer(None)
+        viewer.resize(900, 500)
+        viewer._setupCompactLegend(image)
+        self.assertEqual(viewer.legendLabel.width(), 370)
+        self.assertGreaterEqual(viewer.legendLabel.pixmap().width(), 740)
+        viewer.close()
+
+    def test_edge_workshop_legend_preserves_high_density_and_logical_size(self):
+        image = SimpleNamespace(tmin_shown=10., tmax_shown=50., n_colors=256, colormap='inferno')
+        pane = LegendImagePane(ImageGraphicsView())
+        pane.resize(1000, 600)
+        legend = build_compact_temperature_legend_pixmap(image, device_pixel_ratio=2.)
+        pane.set_legend_pixmap(legend)
+        self.assertEqual(pane.legendLabel.width(), 370)
+        self.assertEqual(pane.legendLabel.pixmap().width(), 740)
+        self.assertEqual(pane.legendLabel.pixmap().devicePixelRatioF(), 2.)
+        pane.close()
+
+    def test_export_legend_is_rerendered_not_enlarged_from_preview(self):
+        from tools import thermal_tools as tt
+        from PIL import Image
+
+        params = dict(tmin=7.4, tmax=57., colormap='inferno', n_colors=256, col_low='k', col_high='r')
+        small = tt.build_horizontal_legend_image(params, width=370)
+        native = tt.build_horizontal_legend_image(params, width=1480)
+        self.assertEqual(native.shape[:2], (small.shape[0] * 4, 1480))
+        enlarged = np.asarray(Image.fromarray(small).resize((1480, native.shape[0]), Image.Resampling.BICUBIC))
+        self.assertGreater(float(np.abs(native.astype(float) - enlarged.astype(float)).mean()), .5)
+        # UI and all export paths share the very same layout and glyphs.
+        name = tt.COLORMAP_NAMES[tt.COLORMAPS.index('inferno')]
+        rgba = render_compact_legend(tt._legend_colormap(params), name, 7.4, 57.,
+                                     width=1480, col_low='k', col_high='r')
+        white = Image.new('RGBA', rgba.size, 'white')
+        white.alpha_composite(rgba)
+        np.testing.assert_array_equal(native, np.asarray(white.convert('RGB'))[:, :, ::-1])
+        for width in (100, 640, 1280, 2560, 8192):
+            with self.subTest(width=width):
+                self.assertEqual(horizontal_legend_width(width), min(width, max(320, round(width * .55))))
+
+    def test_legend_colors_units_and_rendering_are_worker_safe(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tools import thermal_tools as tt
+
+        params = dict(tmin=-10., tmax=50., colormap='inferno', n_colors=4, col_low='k', col_high='r')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            celsius, fahrenheit = list(pool.map(
+                lambda unit: tt.build_horizontal_legend_image(params, unit, width=740), ('C', 'F')))
+        # Limit colors and discrete palette steps survive the higher definition.
+        np.testing.assert_array_equal(celsius[80, 28], [0, 0, 0])
+        np.testing.assert_array_equal(celsius[80, 710], [0, 0, 255])
+        np.testing.assert_array_equal(celsius[76:96, 50:690], fahrenheit[76:96, 50:690])
+        self.assertFalse(np.array_equal(celsius[120:150], fahrenheit[120:150]))
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from html import escape
 from itertools import count
-from math import floor
+from math import ceil, floor
 
 from PyQt6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer
 from PyQt6.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPainterPath, QPainterPathStroker, QPen, QTransform
@@ -70,6 +70,22 @@ def annotation_font(bold=False) -> QFont:
     font.setPointSize(screen_scaled_point_size())
     font.setBold(bool(bold))
     return font
+
+
+def logical_pixmap_size(pixmap):
+    """Widget geometry must use logical units, not HiDPI raster dimensions."""
+    size = pixmap.deviceIndependentSize()
+    return QSize(ceil(size.width()), ceil(size.height()))
+
+
+def fit_legend_pixmap(pixmap, width, height):
+    """Fit without enlarging, preserving the raster's high-density backing."""
+    size = pixmap.deviceIndependentSize()
+    if size.width() <= width and size.height() <= height:
+        return pixmap
+    ratio = pixmap.devicePixelRatioF()
+    return pixmap.scaled(max(1, round(width * ratio)), max(1, round(height * ratio)),
+                         Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
 
 
 def graphics_view_stylesheet() -> str:

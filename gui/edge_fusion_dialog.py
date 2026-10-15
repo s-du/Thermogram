@@ -512,7 +512,8 @@ class EdgeFusionDialog(QDialog):
             image = SimpleNamespace(tmin_shown=settings.tmin, tmax_shown=settings.tmax,
                                     colormap=settings.colormap, n_colors=settings.n_colors,
                                     user_lim_col_low=settings.col_low, user_lim_col_high=settings.col_high)
-            pixmap = wid.build_compact_temperature_legend_pixmap(image, temp_unit=self.temp_unit)
+            pixmap = wid.build_compact_temperature_legend_pixmap(
+                image, temp_unit=self.temp_unit, device_pixel_ratio=self.devicePixelRatioF())
         else:
             pixmap = QPixmap.fromImage(vertical_image)
         self.legend_pane.set_legend_pixmap(pixmap, horizontal=style == 'compact')

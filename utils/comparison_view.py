@@ -3,7 +3,7 @@ from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from utils.ui import ImageGraphicsView
+from utils.ui import ImageGraphicsView, fit_legend_pixmap, logical_pixmap_size
 
 
 class BeforeAfterImageView(ImageGraphicsView):
@@ -207,12 +207,9 @@ class LegendImagePane(QWidget):
             return
         width = max(1, min(520, self.width() - 24)) if self._horizontal else min(180, max(100, self.width() // 4))
         height = 90 if self._horizontal else max(1, min(440, self.height() - 24))
-        pixmap = self._legend_source
-        if pixmap.width() > width or pixmap.height() > height:
-            pixmap = pixmap.scaled(width, height, Qt.AspectRatioMode.KeepAspectRatio,
-                                  Qt.TransformationMode.SmoothTransformation)
+        pixmap = fit_legend_pixmap(self._legend_source, width, height)
         self.legendLabel.setPixmap(pixmap)
-        self.legendLabel.setFixedSize(pixmap.size())
+        self.legendLabel.setFixedSize(logical_pixmap_size(pixmap))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

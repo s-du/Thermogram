@@ -16,6 +16,7 @@ import resources as res
 from tools import project_store as store
 from utils.config import config
 from utils.ui import InfoTipButton
+from utils.toolbar import set_category_icon
 
 CHECKBOXES = ('checkBox_edges', 'checkBox_legend', 'checkBox_keep_temp', 'checkBox_keep_palette',
               'checkBox_keep_radiometric', 'pushButton_hide_markers')
@@ -164,9 +165,10 @@ class ProjectController(QObject):
         actions = []
         for name, text, shortcut, callback, icon in (
                 ('actionLoad_project', 'Load Project…', QKeySequence.StandardKey.Open, self.load, 'browse.svg'),
-                ('actionSave_project', 'Save Project', QKeySequence.StandardKey.Save, self.save, 'save_image.svg'),
-                ('actionSave_project_as', 'Save Project As…', QKeySequence.StandardKey.SaveAs, self.save_as, 'save_image.svg')):
-            action = QAction(QIcon(res.find('img/svg_icons/' + icon)), text, window)
+                ('actionSave_project', 'Save Project', QKeySequence.StandardKey.Save, self.save, 'save_project.svg'),
+                ('actionSave_project_as', 'Save Project As…', QKeySequence.StandardKey.SaveAs, self.save_as, 'save_project_as.svg')):
+            action = QAction(text, window)
+            set_category_icon(action, icon, 'files')
             action.setObjectName(name)
             action.setShortcut(QKeySequence(shortcut))
             action.triggered.connect(lambda checked=False, fn=callback: fn())

@@ -250,6 +250,7 @@
      <string>File</string>
     </property>
     <addaction name="actionLoad_folder"/>
+    <addaction name="actionSave_current_view"/>
     <addaction name="actionSave_Image"/>
     <addaction name="actionProcess_all"/>
     <addaction name="actionCreate_anim"/>
@@ -276,16 +277,9 @@
     <addaction name="actionRadiometric_parameters"/>
     <addaction name="actionEdge_Mix"/>
    </widget>
-   <widget class="QMenu" name="menuFlight_Data">
-    <property name="title">
-     <string>Flight Data</string>
-    </property>
-    <addaction name="actionFlight_map"/>
-   </widget>
    <addaction name="menuFile"/>
    <addaction name="menuSettings"/>
    <addaction name="menuview"/>
-   <addaction name="menuFlight_Data"/>
    <addaction name="menuAbout"/>
   </widget>
   <widget class="QStatusBar" name="statusbar"/>
@@ -320,6 +314,9 @@
    <addaction name="action3D_temperature"/>
    <addaction name="actionFind_maxima"/>
    <addaction name="separator"/>
+   <addaction name="actionFlight_map"/>
+   <addaction name="separator"/>
+   <addaction name="actionSave_current_view"/>
    <addaction name="actionSave_Image"/>
    <addaction name="actionProcess_all"/>
    <addaction name="actionCreate_Report"/>
@@ -1454,6 +1451,20 @@
     <string>Options</string>
    </property>
   </action>
+  <action name="actionSave_current_view">
+   <property name="enabled">
+    <bool>false</bool>
+   </property>
+   <property name="text">
+    <string>Save current view…</string>
+   </property>
+   <property name="toolTip">
+    <string>Quickly save the thermal visualization with visible annotations and the current legend</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Shift+E</string>
+   </property>
+  </action>
   <action name="actionSave_Image">
    <property name="enabled">
     <bool>false</bool>
@@ -1595,10 +1606,10 @@
     <bool>false</bool>
    </property>
    <property name="text">
-    <string>Flight on map</string>
+    <string>Flight data</string>
    </property>
    <property name="toolTip">
-    <string>Show geographic context of the flight</string>
+    <string>Show the loaded photos and their capture locations on a map</string>
    </property>
   </action>
  </widget>

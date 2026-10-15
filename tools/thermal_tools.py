@@ -31,6 +31,7 @@ import resources as res
 from utils.config import config, thermal_config
 from utils.logger import info, error, debug, warning
 from utils.exceptions import ThermogramError, FileOperationError
+from utils.temperature_legend import horizontal_legend_width, render_compact_legend
 
 
 def _cv_read_all_path_reduced(path, reduction=2):
@@ -511,66 +512,21 @@ def build_compact_legend_image(custom_params, target_height, temp_unit='C'):
 
 
 def build_horizontal_legend_image(custom_params, temp_unit='C', width=740):
-    """Build the compact horizontal legend used by the default viewer style."""
-    tmin = float(custom_params["tmin"])
-    tmax = float(custom_params["tmax"])
-    custom_cmap = _legend_colormap(custom_params)
-    width = max(320, int(width))
-    # Keep the export card deliberately shallow so it complements the image
-    # instead of looking like a second panel. A single-stroke title also
-    # avoids the artificial bold/outlined effect of Hershey text at export
-    # resolutions.
-    height = 88
-    pad = 16
-    title_y = 20
-    bar_y = 29
-    bar_h = 21
-    cap_w = 9
-    legend = np.full((height, width, 3), 255, dtype=np.uint8)
-
-    cv2.rectangle(legend, (0, 0), (width - 1, height - 1), (100, 100, 100), 1)
-    suffix = 'F' if temp_unit == 'F' else 'C'
-    title = f"Temperature [{suffix}]"
-    cv2.putText(legend, title, (pad, title_y), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (32, 36, 42), 1, cv2.LINE_AA)
-    palette_name = str(custom_params["colormap"])
-    palette_size = cv2.getTextSize(palette_name, cv2.FONT_HERSHEY_SIMPLEX, 0.43, 1)[0]
-    cv2.putText(
-        legend,
-        palette_name,
-        (width - pad - palette_size[0], title_y),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.43,
-        (95, 102, 112),
-        1,
-        cv2.LINE_AA,
-    )
-
-    bar_x = pad + cap_w
-    bar_w = width - 2 * (pad + cap_w)
-    rgba = custom_cmap(np.linspace(0.0, 1.0, bar_w))
-    gradient_bgr = (rgba[:, :3] * 255).astype(np.uint8)[:, ::-1]
-    legend[bar_y:bar_y + bar_h, bar_x:bar_x + bar_w] = np.repeat(
-        gradient_bgr[np.newaxis, :, :], bar_h, axis=0
-    )
-    low_bgr = _legend_limit_bgr(custom_params.get("col_low", "c"), custom_cmap(0.0)[:3])
-    high_bgr = _legend_limit_bgr(custom_params.get("col_high", "c"), custom_cmap(1.0)[:3])
-    legend[bar_y:bar_y + bar_h, pad:bar_x] = low_bgr
-    legend[bar_y:bar_y + bar_h, bar_x + bar_w:width - pad] = high_bgr
-    cv2.rectangle(legend, (pad, bar_y), (width - pad, bar_y + bar_h), (95, 102, 112), 1)
-
-    span = abs(tmax - tmin)
-    decimals = 2 if span < 10.0 else 1
-    values = [tmin, (tmin + tmax) * 0.5, tmax]
-    labels = [f"{_legend_display_temp(value, temp_unit):.{decimals}f} {suffix}" for value in values]
-    baseline = 73
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    scale = 0.44
-    cv2.putText(legend, labels[0], (pad, baseline), font, scale, (32, 36, 42), 1, cv2.LINE_AA)
-    middle_size = cv2.getTextSize(labels[1], font, scale, 1)[0]
-    cv2.putText(legend, labels[1], ((width - middle_size[0]) // 2, baseline), font, scale, (32, 36, 42), 1, cv2.LINE_AA)
-    max_size = cv2.getTextSize(labels[2], font, scale, 1)[0]
-    cv2.putText(legend, labels[2], (width - pad - max_size[0], baseline), font, scale, (32, 36, 42), 1, cv2.LINE_AA)
-    return legend
+    """Render at native export resolution using the same design as the UI."""
+    name = custom_params['colormap']
+    try:
+        name = COLORMAP_NAMES[COLORMAPS.index(name)]
+    except (ValueError, IndexError):
+        pass
+    legend = render_compact_legend(
+        _legend_colormap(custom_params), name,
+        float(custom_params['tmin']), float(custom_params['tmax']), width=width,
+        temp_unit=temp_unit, col_low=custom_params.get('col_low', 'c'),
+        col_high=custom_params.get('col_high', 'c'))
+    # Rounded corners are transparent in the UI, white on the export canvas.
+    background = Image.new('RGBA', legend.size, 'white')
+    background.alpha_composite(legend)
+    return np.asarray(background.convert('RGB'))[:, :, ::-1].copy()
 
 
 def build_histogram_legend_image(custom_params, raw_data, target_height, temp_unit='C'):
@@ -638,7 +594,7 @@ def append_export_legend(cv_image, custom_params, legend_type='compact', raw_dat
 
     image_h, image_w = cv_image.shape[:2]
     if legend_type == 'compact':
-        target_width = min(760, max(320, int(image_w * 0.55)))
+        target_width = horizontal_legend_width(image_w)
         legend = build_export_legend_image(
             custom_params,
             legend_type,

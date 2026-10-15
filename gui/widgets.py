@@ -16,6 +16,7 @@ import numpy as np
 import resources as res
 from tools import thermal_tools as tt
 from utils.annotations import item_scene_path, measurement_items
+from utils.temperature_legend import render_compact_legend
 from utils.ui import (
     AnnotationLabel,
     ImageGraphicsView,
@@ -25,48 +26,10 @@ from utils.ui import (
     configure_graphics_view,
     make_cosmetic_pen,
     layout_annotation_labels,
+    fit_legend_pixmap,
+    logical_pixmap_size,
     screen_scaled_point_size,
 )
-
-# UI layouts and assets are resolved through utils.config and resources.
-_LEGEND_FONT_FAMILY = None
-
-
-def _legend_font(bold=False):
-    """Return a renderable, screen-scaled font for raster legend exports."""
-    global _LEGEND_FONT_FAMILY
-    if _LEGEND_FONT_FAMILY is None:
-        available = set(QFontDatabase.families())
-        app = QApplication.instance()
-        candidates = [
-            app.font().family() if app is not None else "",
-            "Segoe UI",
-            "Arial",
-            "DejaVu Sans",
-        ]
-        _LEGEND_FONT_FAMILY = next((name for name in candidates if name in available), "")
-        if not _LEGEND_FONT_FAMILY:
-            try:
-                import matplotlib
-
-                font_path = os.path.join(
-                    matplotlib.get_data_path(),
-                    "fonts",
-                    "ttf",
-                    "DejaVuSans.ttf",
-                )
-                font_id = QFontDatabase.addApplicationFont(font_path)
-                families = QFontDatabase.applicationFontFamilies(font_id)
-                if families:
-                    _LEGEND_FONT_FAMILY = families[0]
-            except (OSError, RuntimeError):
-                pass
-
-    font = annotation_font(bold=bold)
-    if _LEGEND_FONT_FAMILY:
-        font.setFamily(_LEGEND_FONT_FAMILY)
-    return font
-
 
 def thermal_colormap(colormap_name, n_colors=256):
     """Resolve built-in and Thermogram custom colormaps consistently."""
@@ -127,103 +90,26 @@ def _palette_display_name(colormap_name):
         return str(colormap_name)
 
 
-def build_compact_temperature_legend_pixmap(img_object, temp_unit='C', width=370) -> QPixmap:
-    """Create the default compact horizontal temperature legend."""
-    tmin = float(img_object.tmin_shown)
-    tmax = float(img_object.tmax_shown)
-    n_colors = max(2, int(img_object.n_colors))
-    colormap_name = img_object.colormap
-    colormap = thermal_colormap(colormap_name, n_colors)
-
-    title_font = _legend_font(bold=True)
-    value_font = _legend_font(bold=False)
-    value_font.setPointSize(max(8, value_font.pointSize() - 1))
-    title_metrics = QFontMetrics(title_font)
-    value_metrics = QFontMetrics(value_font)
-
-    outer_pad = 10
-    title_baseline = outer_pad + title_metrics.ascent()
-    bar_top = title_baseline + title_metrics.descent() + 7
-    bar_height = 18
-    value_baseline = bar_top + bar_height + 6 + value_metrics.ascent()
-    height = value_baseline + value_metrics.descent() + outer_pad
-
-    pixmap = QPixmap(width, height)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHints(
-        QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing
-    )
-
-    card_rect = QRectF(0.5, 0.5, width - 1.0, height - 1.0)
-    card_path = QPainterPath()
-    card_path.addRoundedRect(card_rect, 7.0, 7.0)
-    painter.fillPath(card_path, QColor(255, 255, 255, 232))
-    painter.setPen(QPen(QColor(45, 50, 58, 130), 1))
-    painter.drawPath(card_path)
-
-    painter.setFont(title_font)
-    painter.setPen(QColor("#20242a"))
-    painter.drawText(outer_pad, title_baseline, f"Temperature [{'°F' if temp_unit == 'F' else '°C'}]")
-
-    palette_name = _palette_display_name(colormap_name)
-    palette_width = title_metrics.horizontalAdvance(palette_name)
-    painter.setPen(QColor("#5f6670"))
-    painter.drawText(width - outer_pad - palette_width, title_baseline, palette_name)
-
-    cap_width = 8
-    bar_rect = QRectF(
-        outer_pad + cap_width,
-        bar_top,
-        width - 2 * (outer_pad + cap_width),
-        bar_height,
-    )
-    gradient = QLinearGradient(bar_rect.left(), bar_rect.top(), bar_rect.right(), bar_rect.top())
-    for index in range(65):
-        position = index / 64.0
-        gradient.setColorAt(position, QColor.fromRgbF(*colormap(position)))
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(gradient)
-    painter.drawRect(bar_rect)
-
-    low_color = QColor.fromRgbF(*colormap(0.0))
-    high_color = QColor.fromRgbF(*colormap(1.0))
-    matplotlib_color_names = {"k": "black", "w": "white", "r": "red"}
-    low_limit_color = getattr(img_object, "user_lim_col_low", "c")
-    high_limit_color = getattr(img_object, "user_lim_col_high", "c")
-    if low_limit_color != "c":
-        low_color = QColor(matplotlib_color_names.get(low_limit_color, str(low_limit_color)))
-    if high_limit_color != "c":
-        high_color = QColor(matplotlib_color_names.get(high_limit_color, str(high_limit_color)))
-    painter.fillRect(
-        QRectF(outer_pad, bar_top, cap_width, bar_height),
-        low_color,
-    )
-    painter.fillRect(
-        QRectF(width - outer_pad - cap_width, bar_top, cap_width, bar_height),
-        high_color,
-    )
-    painter.setPen(QPen(QColor("#5f6670"), 1))
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.drawRect(QRectF(outer_pad, bar_top, width - 2 * outer_pad, bar_height))
-
-    def display_temp(value):
-        return value * 9.0 / 5.0 + 32.0 if temp_unit == 'F' else value
-
-    span = abs(tmax - tmin)
-    decimals = 2 if span < 10.0 else 1
-    suffix = '°F' if temp_unit == 'F' else '°C'
-    values = [display_temp(tmin), display_temp((tmin + tmax) * 0.5), display_temp(tmax)]
-    labels = [f"{value:.{decimals}f}{suffix}" for value in values]
-    painter.setFont(value_font)
-    painter.setPen(QColor("#20242a"))
-    painter.drawText(outer_pad, value_baseline, labels[0])
-    middle_width = value_metrics.horizontalAdvance(labels[1])
-    painter.drawText((width - middle_width) // 2, value_baseline, labels[1])
-    maximum_width = value_metrics.horizontalAdvance(labels[2])
-    painter.drawText(width - outer_pad - maximum_width, value_baseline, labels[2])
-    painter.end()
-    return pixmap
+def build_compact_temperature_legend_pixmap(img_object, temp_unit='C', width=370,
+                                           device_pixel_ratio=None) -> QPixmap:
+    """Keep logical UI size constant while supplying high-density image pixels."""
+    app = QApplication.instance()
+    screen = app.primaryScreen() if app is not None else None
+    ratio = screen.devicePixelRatio() if device_pixel_ratio is None and screen else device_pixel_ratio
+    # A 2x source also stays sharp at fractional scaling and when moving between
+    # standard and HiDPI displays. Higher-density screens get their native ratio.
+    ratio = max(2.0, float(ratio or 1.0))
+    image = render_compact_legend(
+        thermal_colormap(img_object.colormap, max(2, int(img_object.n_colors))),
+        _palette_display_name(img_object.colormap),
+        float(img_object.tmin_shown), float(img_object.tmax_shown), width=width,
+        temp_unit=temp_unit, col_low=getattr(img_object, 'user_lim_col_low', 'c'),
+        col_high=getattr(img_object, 'user_lim_col_high', 'c'), pixel_ratio=ratio,
+        font_size=round(screen_scaled_point_size(screen) * 96 / 72))
+    raster = QImage(image.tobytes(), image.width, image.height, image.width * 4,
+                    QImage.Format.Format_RGBA8888).copy()
+    raster.setDevicePixelRatio(ratio)
+    return QPixmap.fromImage(raster)
 
 
 def build_fusion_legend_pixmap(legend_params: dict, temp_unit: str = 'C', target_height: int = 0) -> QPixmap:
@@ -726,15 +612,9 @@ class DualViewer(QWidget):
             max_height = max(1, min(440, self.height() - 24))
             label = self.verticalLegendLabel
         pixmap = self._legend_source_pixmap
-        if pixmap.width() > max_width or pixmap.height() > max_height:
-            pixmap = pixmap.scaled(
-                max_width,
-                max_height,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
+        pixmap = fit_legend_pixmap(pixmap, max_width, max_height)
         label.setPixmap(pixmap)
-        label.setFixedSize(pixmap.size())
+        label.setFixedSize(logical_pixmap_size(pixmap))
         self.legendLabel = label
 
     def set_legend_pixmap(self, pixmap, visible=True):
@@ -1249,10 +1129,11 @@ class PhotoViewer(QGraphicsView):
         pixmap = build_compact_temperature_legend_pixmap(
             img_object,
             temp_unit=self.temp_unit,
+            device_pixel_ratio=self.devicePixelRatioF(),
         )
         self.legendLabel = QLabel(self)
         self.legendLabel.setPixmap(pixmap)
-        self.legendLabel.setFixedSize(pixmap.size())
+        self.legendLabel.setFixedSize(logical_pixmap_size(pixmap))
         self.legendLabel.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.legendLabel.setProperty("legendPlacement", "bottom-center")
         self._setCompactLegendMargin(True)
