@@ -111,6 +111,7 @@ class FlightDataDialog(QDialog):
         self.points = [dict(idx=photo.index, lat=photo.latitude, lon=photo.longitude,
                             name=photo.name) for photo in self.photos if photo.has_location]
         self._map_name = ''
+        self._map_selection_name = ''
         self._map_ready = False
         self._generation = 0
         self._weather_task = None
@@ -233,7 +234,9 @@ class FlightDataDialog(QDialog):
         if len(points) > 1:
             mapping.fit_bounds([[min(latitudes), min(longitudes)],
                                 [max(latitudes), max(longitudes)]])
-        folium.Element(f'var flightSelectionLayer = L.layerGroup().addTo({self._map_name});').add_to(mapping.get_root().script)
+        # Let Folium render the layer after its parent map has been initialized.
+        selection = folium.FeatureGroup(name='Selected pictures', control=False).add_to(mapping)
+        self._map_selection_name = selection.get_name()
         return mapping.get_root().render()
 
     def _build_weather_tab(self):
@@ -365,27 +368,35 @@ class FlightDataDialog(QDialog):
             self._focus_map()
 
     def _map_loaded(self, ok):
-        self._map_ready = bool(ok)
-        if ok:
+        self._map_ready = False
+        if not ok:
+            self.map_status.setText('Map tiles could not be loaded. Check the network connection.')
+            return
+        # A successful HTML load does not guarantee that its map scripts ran.
+        self.web.page().runJavaScript(
+            f'typeof {self._map_name} !== "undefined" && '
+            f'typeof {self._map_selection_name} !== "undefined"', self._map_initialized)
+
+    def _map_initialized(self, ready):
+        self._map_ready = bool(ready)
+        if self._map_ready:
             self._focus_map()
         else:
-            self.map_status.setText('Map tiles could not be loaded. Check the network connection.')
+            self.map_status.setText('The map could not initialize. Check the network connection and reopen Flight data.')
 
     def _focus_map(self):
         if self.web is None or not self._map_ready:
             return
         locations = [[photo.latitude, photo.longitude] for photo in self._selected_photos()
                      if photo.has_location]
-        if not locations:
-            self.web.page().runJavaScript('flightSelectionLayer.clearLayers();')
-            return
         encoded = json.dumps(locations)
-        js = ('flightSelectionLayer.clearLayers();'
+        js = (f'{self._map_selection_name}.clearLayers();'
               f'{encoded}.forEach(function(p) {{ L.circleMarker(p, {{radius: 11, color: "#dc633f", '
-              'weight: 3, fillOpacity: 0}}).addTo(flightSelectionLayer); });')
+              'weight: 3, fillOpacity: 0}).addTo('
+              f'{self._map_selection_name}); }});')
         if len(locations) == 1:
             js += f'{self._map_name}.setView({json.dumps(locations[0])}, 17);'
-        else:
+        elif locations:
             js += f'{self._map_name}.fitBounds({encoded}, {{padding: [32, 32], maxZoom: 17}});'
         self.web.page().runJavaScript(js)
 

@@ -2,6 +2,9 @@
 import io
 import json
 import os
+import re
+import shutil
+import subprocess
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
@@ -99,6 +102,7 @@ class FlightDataDialogTests(unittest.TestCase):
         self.assertIsNotNone(dialog._weather_data)
         self.assertIn('hourly samples', dialog.weather_status.text())
 
+    @unittest.skipUnless(shutil.which('node'), 'Node.js is needed to execute the map regression scripts')
     def test_map_focus_tracks_single_and_multiple_selected_pictures(self):
         images = [SimpleNamespace(path=f'DJI_{index:04d}_T.JPG', source_metadata={
             'gps': (50.85 + index * .01, 4.35 + index * .01),
@@ -106,17 +110,77 @@ class FlightDataDialogTests(unittest.TestCase):
         with patch('gui.flight_data_dialog.QWebEngineView', None):
             dialog = FlightDataDialog(images=images)
         self.addCleanup(dialog.close)
+        # Execute the actual generated scripts with a small Leaflet test double.
+        # addTo deliberately requires an initialized parent, as Leaflet does.
+        leaflet_stub = '''
+            function layer() {
+                return {
+                    layers: [],
+                    addLayer: function(child) { this.layers.push(child); },
+                    clearLayers: function() { this.layers = []; },
+                    addTo: function(parent) { parent.addLayer(this); return this; },
+                    bindPopup: function() { return this; },
+                    bindTooltip: function() { return this; },
+                    setContent: function() { return this; },
+                    setView: function(point, zoom) { this.lastView = [point, zoom]; },
+                    fitBounds: function(points, options) { this.lastBounds = points; }
+                };
+            }
+            var L = {
+                CRS: { EPSG3857: {} },
+                map: layer, tileLayer: layer, circleMarker: layer,
+                popup: layer, featureGroup: layer, layerGroup: layer,
+                control: { scale: layer }
+            };
+            var $ = function(html) { return [html]; };
+        '''
+        html = dialog._build_html(dialog.points)
+        # Node executes Folium's unmodified inline JavaScript, including its
+        # modern syntax, without requiring a map CDN or a visible browser.
+        program = [leaflet_stub, *re.findall(r'<script[^>]*>(.*?)</script>', html, re.S)]
+        snapshot = ('console.log(JSON.stringify({'
+                    f'view: {dialog._map_name}.lastView, '
+                    f'bounds: {dialog._map_name}.lastBounds, '
+                    f'count: {dialog._map_selection_name}.layers.length'
+                    '}));')
         scripts = []
         dialog.web = SimpleNamespace(page=lambda: SimpleNamespace(runJavaScript=scripts.append))
         dialog._map_ready = True
-        dialog._map_name = 'flightMap'
         dialog._focus_map()
-        self.assertIn('setView', scripts[-1])
+        program.extend([scripts[-1], snapshot])
         dialog.picture_list.topLevelItem(1).setSelected(True)
-        self.assertIn('fitBounds', scripts[-1])
-        self.assertIn('50.86', scripts[-1])
+        program.extend([scripts[-1], snapshot])
         dialog.picture_list.clearSelection()
-        self.assertIn('clearLayers', scripts[-1])
+        program.extend([scripts[-1], snapshot])
+        result = subprocess.run([shutil.which('node'), '-'], input='\n'.join(program),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        single, multiple, cleared = map(json.loads, result.stdout.splitlines())
+        self.assertEqual(single['view'], [[50.85, 4.35], 17])
+        self.assertEqual(single['count'], 1)
+        self.assertEqual(multiple['bounds'],
+                         [[photo.latitude, photo.longitude] for photo in dialog.photos])
+        self.assertEqual(multiple['count'], 2)
+        self.assertEqual(cleared['count'], 0)
+
+    def test_failed_map_initialization_does_not_run_selection_scripts(self):
+        with patch('gui.flight_data_dialog.QWebEngineView', None):
+            dialog = FlightDataDialog()
+        self.addCleanup(dialog.close)
+        scripts = []
+
+        def run_script(script, callback):
+            scripts.append(script)
+            callback(False)
+
+        dialog.web = SimpleNamespace(page=lambda: SimpleNamespace(runJavaScript=run_script))
+        dialog._map_name = 'uninitializedMap'
+        dialog._map_selection_name = 'uninitializedLayer'
+        dialog._map_loaded(True)
+        self.assertFalse(dialog._map_ready)
+        self.assertIn('could not initialize', dialog.map_status.text())
+        dialog._focus_map()
+        self.assertEqual(len(scripts), 1)
 
 
 if __name__ == '__main__':
