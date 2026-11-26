@@ -403,7 +403,6 @@ that image's temperature range. Radiometric TIFF exports elsewhere remain unchan
 - `main.py`: The main Python script for running the application.
 - `gui/`: PyQt6 dialogs, custom viewers/widgets, and project-session UI controllers.
 - `utils/`: Shared configuration, UI helpers, logging, and exceptions.
-- `tests/`: Automated regression tests (run with `python -m unittest discover -s tests -v`).
 - `docs/`: Architecture and supporting documentation.
 
 Only `main.py` remains at the root as the application entry point. Launch with
