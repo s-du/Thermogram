@@ -1,5 +1,5 @@
 <p align="center">
-    <a href=""><img src="resources/img/title_thermogram.png" alt="Thermogram" border="0" style="width: 100%;"></a>
+    <a href=""><img src="resources/img/misc/title_thermogram.png" alt="Thermogram" border="0" style="width: 100%;"></a>
 </p>
 
 <!-- Tech badges -->
@@ -10,7 +10,7 @@
 
 
 ## Overview
-Thermogram, our Infrared Laboratory, is an intuitive software designed for processing infrared (IR) images from drones. DJI Thermal Analysis tool on steroids! This application leverages the capabilities of multiple libraries, such as OpenCV and Pillow, and is compatible with DJI Drones. At the moment, the app includes support for Mavic 2 Enterprise, Mavic 3 series (M3T), Matrice 4 series (M4T), Matrice 5 series (M5T), Matrice 30 (M30T), and Zenmuse H30T imagery. The software features a user-friendly GUI, advanced visualization options, many processing options, and batch export possibilities. It includes some useful scripts such as converting DJI format to Tiff (useful for Agisoft or Pix4D processing).
+Thermogram, our Infrared Laboratory, is an intuitive software designed for processing infrared (IR) images from drones and thermal orthomosaics. DJI Thermal Analysis tool on steroids! This application leverages the capabilities of multiple libraries, such as OpenCV and Pillow, and is compatible with DJI Drones. At the moment, the app includes support for Mavic 2 Enterprise, Mavic 3 series (M3T), Matrice 4 series (M4T), Matrice 5 series (M5T), Matrice 30 (M30T), and Zenmuse H30T imagery. The software features a user-friendly GUI, advanced visualization options, many processing options, and batch export possibilities. It includes some useful scripts such as converting DJI format to Tiff (useful for Agisoft or Pix4D processing).
 
 **The project is still in pre-release, so do not hesitate to send your recommendations or the bugs you encountered!**
 
@@ -18,6 +18,11 @@ Thermogram, our Infrared Laboratory, is an intuitive software designed for proce
     <i>GUI for thermal image processing</i>
 
 ## Last news
+- Current development (not yet in the portable release):
+    - Import thermal orthomosaics, with optional RGB alignment and a drawn region of interest
+    - Save and reopen projects, including annotations and orthomosaic work
+    - Flight data map and on-demand historical weather for geotagged DJI photos
+    - Smart segmentation with a local SAM2 model, temperature contours, and current-view export
 - 16/02/2026 : New functionalities added (not yet in the portable release):
     - Fahrenheit/Celsius option
     - More subtle control of image parameters (ex. 'apply radiometric options to all images')
@@ -34,10 +39,13 @@ The app offers the following key features:
     - User-friendly GUI 
     - Dual viewer for simultaneous inspection of RGB and IR data
     - 3D-viewer for viewing temperature data as 'voxels'
+    - Save and reopen `.tgp` projects with measurements and view settings
+    - Flight data map and historical weather for geotagged photos
 - Palette and temperature control
     - Includes all DJI palettes plus some custom ones
     - Advanced temperature adjustment controls
     - Advanced thermal image denoising options
+    - Temperature contours and topographic-style isotherms
 - Compositing
     - Sophisticated edge overlay capabilities
     - Live Edge Fusion workshop with native RGB edges, cleanup filters, artistic blends and reusable recipes
@@ -50,10 +58,15 @@ The app offers the following key features:
     - Advanced maxima detection (local maxima and minima)
     - Grounded-DINO for object detection
     - Segment Anything (SAM) for object segmentation
+    - Optional local SAM2 smart segmentation from an IR or RGB box prompt
 - Exporting
     - Batch export functionality, including the ability to export raw data as TIFF files
+    - Save the current thermal view as PNG or JPEG with visible annotations and legend
     - 'Picture-in-Picture' export format
     - Upscaling for thermal images
+- Importing
+    - Review and select captures from original DJI or organized IR/RGB folders
+    - Load a thermal orthomosaic alone or with an aligned RGB orthomosaic
 - ...
 
 
@@ -96,10 +109,26 @@ with a bounded cache, without reading thermal data or creating full-size RGB cro
 Use the size slider to adjust the grid, and **Views → Picture navigation** to restore
 the dock if it has been closed.
 
+### Flight data and historical weather
+
+Open **Flight data** from the toolbar after importing DJI photos. The **Location**
+tab shows geotagged pictures on a map; selecting one or several pictures focuses
+their locations. Photos without GPS remain in the list. The map preview uses
+PyQt6-WebEngine and Folium, while the picture list and weather tools remain
+available if the map preview cannot be shown.
+
+For one picture with GPS and a capture time, choose the camera's timezone on the
+**Weather** tab and press **Collect weather data**. The request retrieves hourly
+historical estimates for the 24 hours before capture from Open-Meteo, then shows
+air temperature, humidity, wind, precipitation and a selectable plot. Weather is
+fetched only on request and needs a network connection. The estimates are not
+measurements recorded by the drone.
+
 ### Measurement analytics
 
-The **Analytics** toolbar button (bar-chart icon) combines spot, line, polyline
-and rectangle measurements from every imported picture, including hidden ones.
+The **Analytics** toolbar button (bar-chart icon) combines spot, line, polyline,
+rectangle, polygon and smart segmentation measurements from every imported
+picture, including hidden ones.
 It reports native IR sample counts and array/matrix dimensions, average, minimum,
 maximum and population standard deviation in the current temperature unit.
 Invalid/NoData temperatures do not contribute to statistics; empty measurements
@@ -109,7 +138,7 @@ data when available, without changing annotations or loading unvisited pictures.
 Click a column title to sort, or its arrow to select values and set optional
 numeric bounds. Filters combine across columns; the search field narrows the
 whole table. Ctrl/Shift-select rows, then right-click **Show histogram…** to
-compare lines, polylines and rectangles using shared temperature bins. Spots
+compare lines, polylines and areas using shared temperature bins. Spots
 remain in the table but are excluded from distributions. Bar heights can show
 percentages (default) or sample counts. Full series names and colors appear in
 the key below the plot. Double-click a table row to return to its annotation.
@@ -183,6 +212,22 @@ different flights. Only the first selected thermal image is validated at import;
 the others are SDK-loaded when needed. Batch export uses bounded worker buffers
 instead of retaining raw arrays for every unvisited picture.
 
+### Orthomosaic import
+
+Use **File → Load Ortho Folder** to select a folder containing a thermal
+orthomosaic. Choose a raw temperature TIFF or a white-hot PNG/TIFF/JPEG; for a
+white-hot image, enter its original temperature range in °C. An RGB orthomosaic
+is optional. If the two images are not already aligned, place matching points
+in the alignment dialog. Then keep the full image or draw a rectangular or
+polygon region of interest (ROI). Orthomosaics and DJI photo sets are separate
+project types.
+
+Transparent pixels and TIFF NoData values are excluded from thermal measurements,
+including after alignment and resizing. Ordinary black or white pixels are kept
+as valid data. The selected ROI limits the work area, while an untouched ROI
+keeps the full raster. Orthomosaic work can be saved and reopened in a `.tgp`
+project.
+
 ### Processing cache and responsiveness
 
 Normal viewing, RGB crops and rectangle measurements are RAM-first. Each imported
@@ -207,9 +252,9 @@ minima/maxima and polyline viewers) receive lossless files only on demand in a
 private session cache, with a 1 GiB disk budget and atomic publication. Session
 cache files are removed on project reset/window close; custom compositions and
 explicit user exports are kept outside the disposable cache. Original photos and
-pre-existing files are never removed. A future project file should serialize
-sources, processing/alignment settings, annotation geometry/data and custom
-assets—not transient cache paths; save/load project files are not implemented yet.
+pre-existing files are never removed. `.tgp` project files save source references,
+processing/alignment settings, annotation geometry/data and custom assets, but
+not transient cache paths.
 
 The Pictures dock displays model/resolution below thumbnails
 and has a collapsible **Summary** pane for capture time, source dimensions, GPS,
@@ -265,6 +310,19 @@ With the hand tool selected, hold the right mouse button for the magnifier.
 **Ctrl + wheel** changes its diameter; **Shift + wheel** changes magnification.
 The lens and temperature readout stay screen-sized and above annotations, and
 the temporary magnifier is not included in annotated exports.
+
+### Temperature contours and current-view export
+
+In the temperature options, choose **Contours**, **Contours blended**,
+**Contours soft** or **Isotherms (topographic)** to draw temperature lines. The
+blended and soft modes keep the thermal image beneath the lines; the topographic
+mode uses rounded temperature spacing. Thermal statistics and radiometric TIFF
+values continue to use the underlying temperature raster.
+
+Use **File → Save current view…** to save the displayed thermal view as PNG or
+JPEG. It includes visible annotations and the temperature legend when enabled, at
+export resolution. This is a visual export; use the batch export options for
+raw temperature TIFFs and other output formats.
 
 ### Edge Fusion workshop
 
@@ -391,24 +449,33 @@ python main.py
 ## Usage
 
 ### Open image folder
-Choose a folder with DJI images. PLEASE USE THE SAME FILE ORGANIZATION AS THE ONE GENERATED BY DJI. In other words, import a folder as it is generated on the SD card.
-Then the software will load images (this can take some time for large image sets, as many processing operations are undergone during import).
+Choose an original DJI flight folder or separate organized IR/RGB folders in the
+import dialog. Review the detected capture stacks, then select the pictures to
+include. RGB is optional. The import scans headers first; full thermal and RGB
+data are loaded when needed. To open an orthomosaic instead, use **Load Ortho
+Folder** as described above.
 
 
 ### Process individual images
-Once loaded, individual images can be processed. Two tabs are grouped with temperature and palette control. Edge processing can be added by ticking the corresponding checkbox.
+Use the temperature and palette controls to adjust the current picture. Add
+measurements in **Analysis**, choose a contour mode in the temperature options,
+or open the Edge Fusion workshop to combine RGB edges with the thermal view.
 
 ### Navigate through images
-Two arrows on the top of the GUI allow to navigate through the image set. If you want to keep settings when doing so, please check the corresponding options.
+Use the previous/next arrows or click a thumbnail in the **Pictures** dock.
+Ctrl/Shift-select thumbnails to prepare a subset for batch export. Per-picture
+settings and annotations stay with their pictures when navigating.
 
 ### Batch export function 
-The 'Batch export' action is particularly handy to export the entire photoset with the current settings.
+**Batch export** opens with the whole photo set selected by default. Use
+**Export selection…** or the thumbnail context menu to export only the selected
+pictures with the chosen settings. **Save current view…** exports the displayed
+thermal view as a single PNG or JPEG.
 
 ## Coming next
 We plan to implement the following functionalities (in order of importance):
 - FLIR data format conversion
 - Automatic alignment of color and infrared images
-- Automatic meteo data fetching
 - SAM 3 implementation
 - Automatic detection of building pathologies
 - Highlighting of sharp temperature increase
