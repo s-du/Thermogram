@@ -1,5 +1,5 @@
 <p align="center">
-    <a href=""><img src="resources/img/misc/title_thermogram.png" alt="Thermogram" border="0" style="width: 100%;"></a>
+    <img src="resources/img/misc/title_thermogram.png" alt="Thermogram logo" style="width: 100%;">
 </p>
 
 <!-- Tech badges -->
@@ -10,15 +10,23 @@
 
 
 ## Overview
-Thermogram, our Infrared Laboratory, is an intuitive software designed for processing infrared (IR) images from drones and thermal orthomosaics. DJI Thermal Analysis tool on steroids! This application leverages the capabilities of multiple libraries, such as OpenCV and Pillow, and is compatible with DJI Drones. At the moment, the app includes support for Mavic 2 Enterprise, Mavic 3 series (M3T), Matrice 4 series (M4T), Matrice 5 series (M5T), Matrice 30 (M30T), and Zenmuse H30T imagery. The software features a user-friendly GUI, advanced visualization options, many processing options, and batch export possibilities. It includes some useful scripts such as converting DJI format to Tiff (useful for Agisoft or Pix4D processing).
+Thermogram, our Infrared Laboratory, processes infrared (IR) images from drones
+and thermal orthomosaics. DJI Thermal Analysis tool on steroids! It combines
+thermal and RGB viewing, measurements, image processing, and export in one GUI.
+
+The app supports Mavic 2 Enterprise, Mavic 3 series (M3T), Matrice 4 series
+(M4T), Matrice 5 series (M5T), Matrice 30 (M30T), and Zenmuse H30T imagery.
+It also imports thermal orthomosaics, with or without RGB. Tools such as OpenCV
+and Pillow support the image workflows, including DJI-to-TIFF conversion for
+Agisoft or Pix4D processing.
 
 **The project is still in pre-release, so do not hesitate to send your recommendations or the bugs you encountered!**
 
-![](docs/anims/anim_fade.gif) 
+![Thermal image processing in Thermogram](docs/anims/anim_fade.gif)
     <i>GUI for thermal image processing</i>
 
 ## Last news
-- Current development (not yet in the portable release):
+- 26/11/2026 : Current development (not yet in the portable release):
     - Import thermal orthomosaics, with optional RGB alignment and a drawn region of interest
     - Save and reopen projects, including annotations and orthomosaic work
     - Flight data map and on-demand historical weather for geotagged DJI photos
@@ -31,44 +39,90 @@ Thermogram, our Infrared Laboratory, is an intuitive software designed for proce
     - ...
 - 19/01/2026 : New version 0.3 with improved performance and new drone support (DJI M4T, DJI H30T, DJI M30T)
 
-**PORTABLE VERSION AVAILABLE HERE**: https://github.com/s-du/Thermogram/releases/tag/v0.3.1
-
 ## Features
-The app offers the following key features:
-- Usage and visualization
-    - User-friendly GUI 
-    - Dual viewer for simultaneous inspection of RGB and IR data
-    - 3D-viewer for viewing temperature data as 'voxels'
-    - Save and reopen `.tgp` projects with measurements and view settings
-    - Flight data map and historical weather for geotagged photos
-- Palette and temperature control
-    - Includes all DJI palettes plus some custom ones
-    - Advanced temperature adjustment controls
-    - Advanced thermal image denoising options
-    - Temperature contours and topographic-style isotherms
-- Compositing
-    - Sophisticated edge overlay capabilities
-    - Live Edge Fusion workshop with native RGB edges, cleanup filters, artistic blends and reusable recipes
-    - Create customized composite images with infrared and color information superimposed
-    - Manual and point-to-point RGB/infrared alignment with residual-error feedback
-    - Optional calibration-based RGB lens correction during folder import
-- Measurement and Analysis
-    - Spot, line, polyline, rectangle and polygon measurements
-    - Project-wide Analytics table with column filters, histogram comparisons and CSV export
-    - Advanced maxima detection (local maxima and minima)
-    - Grounded-DINO for object detection
-    - Segment Anything (SAM) for object segmentation
-    - Optional local SAM2 smart segmentation from an IR or RGB box prompt
-- Exporting
-    - Batch export functionality, including the ability to export raw data as TIFF files
-    - Save the current thermal view as PNG or JPEG with visible annotations and legend
-    - 'Picture-in-Picture' export format
-    - Upscaling for thermal images
-- Importing
-    - Review and select captures from original DJI or organized IR/RGB folders
-    - Load a thermal orthomosaic alone or with an aligned RGB orthomosaic
-- ...
+- Import DJI photo sets or thermal orthomosaics, with optional RGB imagery.
+- Inspect IR and RGB views, adjust palettes, and display 3D temperatures or contours.
+- Create measurements and compare results across pictures in Analytics.
+- Align RGB with IR, build edge overlays, and use optional detection or segmentation tools.
+- Save projects and export single views, photo sets, reports, or radiometric TIFFs.
+- Explore geotagged photo locations and request historical weather.
 
+## Installation
+
+**Portable release:** [v0.3.1](https://github.com/s-du/Thermogram/releases/tag/v0.3.1).
+
+To run the current source:
+
+```bash
+git clone https://github.com/s-du/Thermogram
+cd Thermogram
+pip install -r requirements.txt
+python main.py
+```
+
+You can activate a virtual environment before installing the dependencies.
+
+## Usage
+
+Start with a DJI photo folder or an orthomosaic. The sections below follow the
+workflow from import and project files through inspection, analysis, and export.
+
+### Smart folder import and mixed cameras
+
+Folder import first asks how your pictures are stored:
+
+- **Original DJI layout**: choose the copied SD-card/flight folder. IR, RGB-wide
+  and zoom companions stay together within each flight subfolder.
+- **Organized data**: choose the separate IR and RGB folders and, if necessary,
+  a separate zoom folder. Uncheck RGB for an IR-only project. Zoom images in the
+  RGB folder are detected automatically. Project outputs are placed in a new
+  Thermogram folder inside the selected IR folder (or original DJI folder).
+
+The app then scans JPEG headers in the background and opens a review grid.
+Each card is a thermal capture with its matching RGB-wide and zoom companions.
+Badges distinguish IR-only, RGB + IR, and RGB + IR + zoom stacks, RGB 4K/8K, and
+standard/UHD thermal JPEGs. The details pane lists every companion and its actual
+dimensions. Group by camera model or capture date, search, and check the captures
+to include. Inclusion remains intact when changing groups or filters. RGB/zoom-only,
+unsupported and unreadable files are shown for inspection but cannot be imported
+without a supported thermal photo. **Change source folders…** returns to the
+first step without changing the existing project.
+
+Pairing first uses the shared capture counter: `_0005_T` is thermal, `_0005_W`
+or `_0005_V` is wide RGB, and `_0005_Z` is zoom. It also checks capture time,
+camera model and aircraft serial when available. The M2EA can use consecutive
+RGB and IR counters, such as `DJI_0212_W` with `DJI_0213_T`. Unique metadata
+can match renamed files; ambiguous companions stay separate for review.
+Original DJI scans keep flight folders separate, while organized scans can pair
+across the folders you selected. Zoom files remain source references, not
+radiometric data.
+
+Different supported camera models can coexist in one project. Each picture
+keeps its own calibration, alignment and source metadata; alignment changes
+apply only to the same camera model. UHD JPEGs affect presentation, while
+temperature analysis uses the SDK's native thermal raster. Resolution labels
+come from actual file dimensions.
+
+Import loads thumbnails and RGB previews on demand instead of creating full-size
+crops for every picture. Cancelling a scan or review leaves the current project
+open. Batch export skips RGB outputs for IR-only captures and distinguishes
+duplicate filenames from different flights.
+
+### Orthomosaic import
+
+Use **File → Load Ortho Folder** to select a folder containing a thermal
+orthomosaic. Choose a raw temperature TIFF or a white-hot PNG/TIFF/JPEG; for a
+white-hot image, enter its original temperature range in °C. An RGB orthomosaic
+is optional. If the two images are not already aligned, place matching points
+in the alignment dialog. Then keep the full image or draw a rectangular or
+polygon region of interest (ROI). Orthomosaics and DJI photo sets are separate
+project types.
+
+Transparent pixels and TIFF NoData values are excluded from thermal measurements,
+including after alignment and resizing. Ordinary black or white pixels are kept
+as valid data. The selected ROI limits the work area, while an untouched ROI
+keeps the full raster. Orthomosaic work can be saved and reopened in a `.tgp`
+project.
 
 ### Save and reopen projects
 
@@ -109,6 +163,10 @@ with a bounded cache, without reading thermal data or creating full-size RGB cro
 Use the size slider to adjust the grid, and **Views → Picture navigation** to restore
 the dock if it has been closed.
 
+The collapsible **Summary** pane shows capture time, source dimensions, GPS,
+altitude and aircraft serial when available. Capture times come from metadata
+or DJI filenames, not file modification dates.
+
 ### Flight data and historical weather
 
 Open **Flight data** from the toolbar after importing DJI photos. The **Location**
@@ -123,145 +181,6 @@ historical estimates for the 24 hours before capture from Open-Meteo, then shows
 air temperature, humidity, wind, precipitation and a selectable plot. Weather is
 fetched only on request and needs a network connection. The estimates are not
 measurements recorded by the drone.
-
-### Measurement analytics
-
-The **Analytics** toolbar button (bar-chart icon) combines spot, line, polyline,
-rectangle, polygon and smart segmentation measurements from every imported
-picture, including hidden ones.
-It reports native IR sample counts and array/matrix dimensions, average, minimum,
-maximum and population standard deviation in the current temperature unit.
-Invalid/NoData temperatures do not contribute to statistics; empty measurements
-show a dash instead of a misleading zero. Statistics use current loaded thermal
-data when available, without changing annotations or loading unvisited pictures.
-
-Click a column title to sort, or its arrow to select values and set optional
-numeric bounds. Filters combine across columns; the search field narrows the
-whole table. Ctrl/Shift-select rows, then right-click **Show histogram…** to
-compare lines, polylines and areas using shared temperature bins. Spots
-remain in the table but are excluded from distributions. Bar heights can show
-percentages (default) or sample counts. Full series names and colors appear in
-the key below the plot. Double-click a table row to return to its annotation.
-
-**Export CSV** saves the filtered table, selected statistics or selected raw
-temperature samples. The histogram dialog also exports its exact bin counts and
-percentages. Raw sample CSVs retain matrix row/column and array index, including
-invalid entries marked as such. Exports use UTF-8 with BOM for Excel, explicit
-units and source paths; work in the background and do not replace an existing
-file on failure/cancellation. Closing the exporting dialog cancels an active
-export. Ctrl+C copies the selected table rows with headings.
-
-### Smart folder import and mixed cameras
-
-Folder import first asks how your pictures are stored:
-
-- **Original DJI layout**: choose the copied SD-card/flight folder. IR, RGB-wide
-  and zoom companions stay together within each flight subfolder.
-- **Organized data**: choose the separate IR and RGB folders and, if necessary,
-  a separate zoom folder. Uncheck RGB for an IR-only project. Zoom images in the
-  RGB folder are detected automatically. Project outputs are placed in a new
-  Thermogram folder inside the selected IR folder (or original DJI folder).
-
-The app then scans JPEG headers in the background and opens a review grid.
-Each card is a thermal capture with its matching RGB-wide and zoom companions.
-Badges distinguish IR-only, RGB + IR, and RGB + IR + zoom stacks, RGB 4K/8K, and
-standard/UHD thermal JPEGs. The details pane lists every companion and its actual
-dimensions. Group by camera model or capture date, search, and check the captures
-to include. Inclusion remains intact when changing groups or filters. RGB/zoom-only,
-unsupported and unreadable files are shown for inspection but cannot be imported
-without a supported thermal photo. **Change source folders…** returns to the
-first step without changing the existing project.
-
-Pairing prioritizes the shared capture counter: `_0005_T` is thermal, `_0005_W`
-or `_0005_V` is wide RGB, and `_0005_Z` is zoom. A per-camera timestamp before
-that counter need not be identical; differences of up to five seconds are
-tolerated. Matching also checks camera model and aircraft serial when available.
-Dates/times distinguish reused counters from different flights; ambiguous
-matches remain separate cards with explanations. Original-layout scans preserve
-flight-folder boundaries; organized-layout scans can pair across the explicitly
-selected source folders. Organized files with role-specific prefixes still match
-by their shared counter. Fully renamed files can use a unique capture-metadata
-match, but conflicting counters or known camera models are never overridden by
-metadata-only matching. M2EA also supports its per-file numbering scheme: `DJI_0212_W` can
-match `DJI_0213_T`. This M2EA-only secondary rule requires consecutive RGB→IR
-counters, original `_W`/`_V` and `_T` suffixes, matching camera models, capture
-times within five seconds, and compatible aircraft serials. Shared-counter
-matches take priority; missing timestamps or ambiguous companions are not
-guessed. The Summary pane identifies these matches as **M2EA consecutive counters**.
-Unchanged non-numbered names can also match by their common stem. No lists are
-paired by sorted file position. Zoom files remain available as source references,
-not radiometric data.
-
-Different supported camera models can coexist in one project. Each image retains
-its own calibration, alignment and source metadata; calibrations are shared only
-between images of the same model. RGB lens correction uses the matching camera
-calibration. Default offsets and applied alignments scale between 4K and 8K RGB
-sources. Alignment propagation is restricted to the current camera model. UHD
-JPEGs are tagged as presentation images: temperature processing still uses the
-SDK's native thermal raster. Resolution tags come from actual file dimensions,
-not assumed camera capabilities (notably, the M30T wide camera is 4K; its zoom
-camera can be 8K, according to [DJI's specifications](https://enterprise.dji.com/matrice-30/specs)).
-
-Import does not generate RGB crops for the entire dataset. Small thumbnails load
-only near the visible grid, RGB previews are created in the background for the
-visited image, and native-resolution RGB crops remain on demand. Header scanning
-seeks past large radiometric blocks rather than loading them into memory. Cancelling a
-scan or review does not close the current project. Batch export skips RGB-only
-derivatives for IR-only captures, and disambiguates duplicate filenames from
-different flights. Only the first selected thermal image is validated at import;
-the others are SDK-loaded when needed. Batch export uses bounded worker buffers
-instead of retaining raw arrays for every unvisited picture.
-
-### Orthomosaic import
-
-Use **File → Load Ortho Folder** to select a folder containing a thermal
-orthomosaic. Choose a raw temperature TIFF or a white-hot PNG/TIFF/JPEG; for a
-white-hot image, enter its original temperature range in °C. An RGB orthomosaic
-is optional. If the two images are not already aligned, place matching points
-in the alignment dialog. Then keep the full image or draw a rectangular or
-polygon region of interest (ROI). Orthomosaics and DJI photo sets are separate
-project types.
-
-Transparent pixels and TIFF NoData values are excluded from thermal measurements,
-including after alignment and resizing. Ordinary black or white pixels are kept
-as valid data. The selected ROI limits the work area, while an untouched ROI
-keeps the full raster. Orthomosaic work can be saved and reopened in a `.tgp`
-project.
-
-### Processing cache and responsiveness
-
-Normal viewing, RGB crops and rectangle measurements are RAM-first. Each imported
-project shares a thread-safe **512 MiB LRU cache** for native thermal data, lens
-remapping tables, RGB previews/native crops and rendered IR images. Keys include
-source size/modification time, calibration, radiometric settings and alignment;
-editing those settings cannot reuse an incompatible crop or temperature raster.
-The active image and stored annotation data are separate from this cache budget.
-Previous images release their raw references when navigating; evicted entries
-are regenerated on demand, without losing measurements, styles or remarks.
-
-Cold image loading/rendering runs outside the GUI thread. Rapid navigation keeps
-only the newest pending request, and the next thermal raster is prefetched (not
-an entire dataset of large RGB images). Rectangle statistics use exact native
-thermal pixels immediately; full-resolution RGB areas load in the background.
-The interactive 3D surface uses at most 48×48 display samples, while statistics,
-Analytics, temperature distributions and measurement exports keep all samples.
-
-The DJI SDK's necessary RAW output uses a unique private system-temp directory,
-not the original-photo directory. Path-only features (reports, custom overlay,
-minima/maxima and polyline viewers) receive lossless files only on demand in a
-private session cache, with a 1 GiB disk budget and atomic publication. Session
-cache files are removed on project reset/window close; custom compositions and
-explicit user exports are kept outside the disposable cache. Original photos and
-pre-existing files are never removed. `.tgp` project files save source references,
-processing/alignment settings, annotation geometry/data and custom assets, but
-not transient cache paths.
-
-The Pictures dock displays model/resolution below thumbnails
-and has a collapsible **Summary** pane for capture time, source dimensions, GPS,
-altitude and aircraft serial when recorded. Capture times are taken from metadata
-or DJI filenames, never the filesystem modification date.
-Animation exports normalize differently sized camera frames onto a fixed canvas
-without distorting their aspect ratio or silently dropping frames.
 
 ### Analysis visibility and selection
 
@@ -311,6 +230,40 @@ With the hand tool selected, hold the right mouse button for the magnifier.
 The lens and temperature readout stay screen-sized and above annotations, and
 the temporary magnifier is not included in annotated exports.
 
+### Smart segmentation
+
+The toolbar's **Smart segmentation** action uses a local SAM2 model to turn an
+IR or RGB box prompt into a thermal area measurement. The model and its optional
+dependencies must be installed separately. See the [setup and workflow](docs/SMART_SEGMENTATION.md)
+for model requirements, measurement details and troubleshooting.
+
+### Measurement analytics
+
+The **Analytics** toolbar button (bar-chart icon) combines spot, line, polyline,
+rectangle, polygon and smart segmentation measurements from every imported
+picture, including hidden ones.
+It reports native IR sample counts and array/matrix dimensions, average, minimum,
+maximum and population standard deviation in the current temperature unit.
+Invalid/NoData temperatures do not contribute to statistics; empty measurements
+show a dash instead of a misleading zero. Statistics use current loaded thermal
+data when available, without changing annotations or loading unvisited pictures.
+
+Click a column title to sort, or its arrow to select values and set optional
+numeric bounds. Filters combine across columns; the search field narrows the
+whole table. Ctrl/Shift-select rows, then right-click **Show histogram…** to
+compare lines, polylines and areas using shared temperature bins. Spots
+remain in the table but are excluded from distributions. Bar heights can show
+percentages (default) or sample counts. Full series names and colors appear in
+the key below the plot. Double-click a table row to return to its annotation.
+
+**Export CSV** saves the filtered table, selected statistics or selected raw
+temperature samples. The histogram dialog also exports its exact bin counts and
+percentages. Raw sample CSVs retain matrix row/column and array index, including
+invalid entries marked as such. Exports use UTF-8 with BOM for Excel, explicit
+units and source paths; work in the background and do not replace an existing
+file on failure/cancellation. Closing the exporting dialog cancels an active
+export. Ctrl+C copies the selected table rows with headings.
+
 ### Temperature contours and current-view export
 
 In the temperature options, choose **Contours**, **Contours blended**,
@@ -347,54 +300,38 @@ legend** to embed the chosen legend, and **Save reusable recipe** to write setti
 beside the image. **Load recipe…** reuses its styling on another image while retaining
 that image's temperature range. Radiometric TIFF exports elsewhere remain unchanged.
 
+### Performance and data handling
+
+Viewing uses a **512 MiB memory cache** for thermal rasters, RGB previews and
+crops. Cold loads run in the background, and rapid navigation keeps the latest
+request. Cached images can be regenerated without losing annotations or settings.
+The 3D view uses fewer display samples to stay responsive; measurement statistics
+and exports keep the native thermal samples.
+
+The DJI SDK writes temporary RAW data to a private system-temp directory.
+Session cache files are removed on reset or close; explicit exports and original
+photos are kept. `.tgp` projects save source references, settings, annotations
+and custom assets, but not transient cache files.
+
+## Screenshots
+
 <p align="center">
-    <a href=""><img src="docs/screens/capture3.png" alt="Thermogram" border="0" style="width: 100%;"></a>
-    
+    <img src="docs/screens/capture3.png" alt="Thermogram main window with image controls" style="width: 100%;">
+
     GUI Overview
 </p>
 
 <p align="center">
-    <a href=""><img src="docs/anims/anim_dual.gif" alt="Thermogram" border="0" style="width: 100%;"></a>
-    
+    <img src="docs/anims/anim_dual.gif" alt="Dual thermal and RGB viewer" style="width: 100%;">
+
     Dual viewer (easy inspection)
 </p>
 
 <p align="center">
-    <a href=""><img src="docs/screens/capture7.png" alt="Thermogram" border="0" style="width: 80%;"></a>
-    
+    <img src="docs/screens/capture7.png" alt="Temperature measurements in the thermal viewer" style="width: 80%;">
+
     Standard measurements
 </p>
-
-<p align="center">
-    <a href=""><img src="docs/anims/anim_overlay.gif" alt="Thermogram" border="0" style="width: 100%;"></a>
-    
-    Thermal image overlay
-</p>
-
-<p align="center">
-    <a href=""><img src="docs/screens/capture4.png" alt="Thermogram" border="0" style="width: 80%;"></a>
-    
-    Find maxima
-</p>
-
-<p align="center">
-    <a href=""><img src="docs/screens/capture5b.png" alt="Thermogram" border="0" style="width: 100%;"></a>
-    
-    Edge overlay
-</p>
-
-<p align="center">
-    <a href=""><img src="docs/screens/capture6b.png" alt="Thermogram" border="0" style="width: 100%;"></a>
-    
-    Denoising
-</p>
-
-<p align="center">
-    <a href=""><img src="docs/anims/anim_3d.gif" alt="Thermogram" border="0" style="width: 100%;"></a>
-    
-    3D visualization
-</p>
-
 
 ## Files and Structure
 - `resources/`: Contains essential resources for the application.
@@ -408,68 +345,12 @@ that image's temperature range. Radiometric TIFF exports elsewhere remain unchan
 Only `main.py` remains at the root as the application entry point. Launch with
 `python main.py`; supporting GUI modules are imported through the `gui` package.
 
-Smart segmentation uses a local SAM2 checkpoint to turn an IR/RGB box prompt
-into a thermal area annotation. See [setup and workflow](docs/SMART_SEGMENTATION.md).
-
 ## Topics
 - Drones
 - Infrared Thermography
 - Inspection
 - Segmentation
 - Building pathologies
-
-## Installation
-
-**PORTABLE VERSION HERE**: [https://github.com/s-du/Thermogram/releases/tag/v0.3.1](https://github.com/s-du/Thermogram/releases/tag/v0.3.1)
-
-OR 
-
-1. Clone the repository:
-```
-git clone https://github.com/s-du/Thermogram
-```
-
-2. Navigate to the app directory:
-```
-cd Thermogram
-```
-3. (Optional) Install and activate a virtual environment
-
-   
-4. Install the required dependencies:
-```
-pip install -r requirements.txt
-```
-
-5. Run the app:
-```
-python main.py
-```
-## Usage
-
-### Open image folder
-Choose an original DJI flight folder or separate organized IR/RGB folders in the
-import dialog. Review the detected capture stacks, then select the pictures to
-include. RGB is optional. The import scans headers first; full thermal and RGB
-data are loaded when needed. To open an orthomosaic instead, use **Load Ortho
-Folder** as described above.
-
-
-### Process individual images
-Use the temperature and palette controls to adjust the current picture. Add
-measurements in **Analysis**, choose a contour mode in the temperature options,
-or open the Edge Fusion workshop to combine RGB edges with the thermal view.
-
-### Navigate through images
-Use the previous/next arrows or click a thumbnail in the **Pictures** dock.
-Ctrl/Shift-select thumbnails to prepare a subset for batch export. Per-picture
-settings and annotations stay with their pictures when navigating.
-
-### Batch export function 
-**Batch export** opens with the whole photo set selected by default. Use
-**Export selection…** or the thumbnail context menu to export only the selected
-pictures with the chosen settings. **Save current view…** exports the displayed
-thermal view as a single PNG or JPEG.
 
 ## Coming next
 We plan to implement the following functionalities (in order of importance):
@@ -488,8 +369,3 @@ Contributions to the Thermogram App are welcome! If you find any bugs, have sugg
 3. Make the necessary changes and commit them.
 4. Push your changes to your fork.
 5. Submit a pull request describing your changes.
-
-
-<p align="center">
-    <a href=""><img src="resources/img/splash_thermogram.png" alt="Thermogram" border="0" style="width: 100%;"></a>
-</p>
